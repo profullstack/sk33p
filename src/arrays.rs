@@ -149,21 +149,7 @@ mod tests {
         assert_eq!(parse_constant(r#""x","y""#), vec![vec![r#""x""#, r#""y""#]]);
     }
 
-    #[test]
-    fn constants_behave_like_ranges() {
-        let f = |s: &str| s.to_string();
-        let got = eval_formulas(&[
-            f("=ROUND(IRR({-1000;300;400;500}),4)"),
-            f("=SUMPRODUCT({1,2,3},{4,5,6})"),
-            f(r#"=TEXTJOIN(",",TRUE,SORT({3;1;2}))"#),
-            f("=MATCH(25,{10,20,30},1)"),
-            f("=INDEX({10,20,30},2)"),
-            f(r#"=COUNTIF({"a","b","a"},"a")"#),
-            f(r#"=TEXTJOIN("-",TRUE,"a,{b}","c")"#),
-        ])
-        .unwrap();
-        assert_eq!(got, vec!["0.089", "32", "1,2,3", "2", "20", "2", "a,{b}-c"]);
-    }
+    // Engine-backed checks live in main.rs's engine_end_to_end (one engine per process).
 
     #[test]
     fn strings_stay_text() {
