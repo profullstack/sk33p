@@ -1,0 +1,23 @@
+[package]
+name = "sk33p"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "A terminal spreadsheet: Rust TUI on hqtui, SkeeptoEngine's C++20 calc core (344 functions, xlsx read/write)."
+homepage = "https://github.com/profullstack/sk33p"
+repository = "https://github.com/profullstack/sk33p"
+readme = "README.md"
+keywords = ["spreadsheet", "tui", "xlsx", "terminal", "excel"]
+categories = ["command-line-utilities"]
+build = "build.rs"
+
+[dependencies]
+hqtui = { git = "https://github.com/profullstack/hqtui" }
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+lto = "thin"
+strip = true

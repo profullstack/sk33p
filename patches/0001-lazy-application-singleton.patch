@@ -1,0 +1,21 @@
+diff --git a/Libraries/SkRoot/source/SkApplication.cpp b/Libraries/SkRoot/source/SkApplication.cpp
+index 4a5e59c..5ff1093 100644
+--- a/Libraries/SkRoot/source/SkApplication.cpp
++++ b/Libraries/SkRoot/source/SkApplication.cpp
+@@ -58,7 +58,7 @@ namespace SkRoot {
+ 	}
+ 	// ========================================================================
+ 	// The application is based on this variable ==============================
+-	static tApplication StaticApplication;
++	// sk33p: constructed on first use (see Instance) to avoid the static init order fiasco.
+ 	//=========================================================================
+ 
+ 	tApplication::tApplication() : tVirtualClass(), m_Global(nullptr), m_SharedStringContainer(nullptr), m_UndoRedoContainer(),m_Clipboard(),m_DateFormatter(nullptr),m_NumberFormatter(nullptr) {
+@@ -260,6 +260,7 @@ namespace SkRoot {
+ 	}
+ 
+ 	tApplication* tApplication::Instance() {
++		static tApplication StaticApplication;
+ 		return (&StaticApplication);
+ 	}
+ 	

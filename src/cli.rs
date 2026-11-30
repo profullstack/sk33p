@@ -1,0 +1,181 @@
+//! Non-interactive subcommands. Each prints to stdout and exits non-zero on error.
+use crate::engine::{cell_name, parse_range, parse_ref, Engine, Kind};
+use std::path::Path;
+
+pub const USAGE: &str = "\
+sk33p: a terminal spreadsheet on SkeeptoEngine (344 Excel functions, xlsx in and out)
+
+USAGE
+  sk33p [FILE]                         open FILE (.xlsx .sker .csv .tsv) in the TUI; new book if omitted
+  sk33p eval FORMULA...                evaluate formulas: sk33p eval '=PMT(5%/12,360,-300000)'
+  sk33p get FILE REF [-s SHEET]        print a cell's value (add --formula for its input)
+  sk33p set FILE REF VALUE... [-s SHEET] [-o OUT]
+                                       write cells (REF VALUE pairs) and save (to OUT or FILE)
+  sk33p cat FILE [RANGE] [-s SHEET] [--csv|--tsv]
+                                       print a sheet or range as a grid, CSV or TSV
+  sk33p sheets FILE                    list sheet names
+  sk33p convert IN OUT [-s SHEET]      convert between .xlsx .sker .csv .tsv
+  sk33p mcp                            run a Model Context Protocol server on stdio
+  sk33p --version | --help
+
+TUI KEYS
+  arrows/hjkl move   Enter/F2 edit   type or = to start   Del clear   Ctrl+Z/Ctrl+Y undo/redo
+  Ctrl+S save   : command (:w :q :e FILE :goto B12 :sheet NAME :addsheet :delsheet :ir :dr :ic :dc)
+  [ ] prev/next sheet   < > column width   g goto   ? help   Ctrl+Q quit
+";
+
+struct Args {
+    pos: Vec<String>,
+    sheet: Option<String>,
+    out: Option<String>,
+    flags: Vec<String>,
+}
+
+fn parse(args: &[String]) -> Result<Args, String> {
+    let mut a = Args { pos: vec![], sheet: None, out: None, flags: vec![] };
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "-s" | "--sheet" => a.sheet = Some(it.next().ok_or("--sheet needs a name")?.clone()),
+            "-o" | "--out" => a.out = Some(it.next().ok_or("--out needs a path")?.clone()),
+            f if f.starts_with("--") => a.flags.push(f.to_string()),
+            _ => a.pos.push(x.clone()),
+        }
+    }
+    Ok(a)
+}
+
+fn open(path: &str, sheet: &Option<String>) -> Result<Engine, String> {
+    let mut e = Engine::new()?;
+    e.load(Path::new(path))?;
+    if let Some(s) = sheet {
+        e.set_active_sheet(s)?;
+    }
+    Ok(e)
+}
+
+pub fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
+    let a = parse(rest)?;
+    match cmd {
+        "eval" => {
+            if a.pos.is_empty() {
+                return Err("eval needs at least one formula".into());
+            }
+            let mut e = Engine::new()?;
+            for (i, f) in a.pos.iter().enumerate() {
+                let text = if f.starts_with('=') { f.clone() } else { format!("={f}") };
+                e.set(i + 1, 1, &text)?;
+            }
+            for i in 0..a.pos.len() {
+                println!("{}", e.display(i + 1, 1));
+            }
+            Ok(())
+        }
+        "get" => {
+            let [file, r] = &a.pos[..] else { return Err("usage: sk33p get FILE REF".into()) };
+            let e = open(file, &a.sheet)?;
+            let (row, col) = parse_ref(r).ok_or(format!("bad cell reference {r:?}"))?;
+            if a.flags.iter().any(|f| f == "--formula") {
+                println!("{}", e.input(row, col));
+            } else {
+                println!("{}", e.display(row, col));
+            }
+            Ok(())
+        }
+        "set" => {
+            if a.pos.len() < 3 || (a.pos.len() - 1) % 2 != 0 {
+                return Err("usage: sk33p set FILE REF VALUE [REF VALUE...] [-o OUT]".into());
+            }
+            let mut e = open(&a.pos[0], &a.sheet)?;
+            for pair in a.pos[1..].chunks(2) {
+                let (row, col) = parse_ref(&pair[0]).ok_or(format!("bad cell reference {:?}", pair[0]))?;
+                e.set(row, col, &pair[1])?;
+            }
+            let out = a.out.clone().unwrap_or_else(|| a.pos[0].clone());
+            e.save(Path::new(&out))?;
+            for pair in a.pos[1..].chunks(2) {
+                let (row, col) = parse_ref(&pair[0]).unwrap();
+                println!("{}\t{}", cell_name(row, col), e.display(row, col));
+            }
+            Ok(())
+        }
+        "cat" => {
+            let file = a.pos.first().ok_or("usage: sk33p cat FILE [RANGE]")?;
+            let e = open(file, &a.sheet)?;
+            let ((r0, c0), (r1, c1)) = match a.pos.get(1) {
+                Some(r) => parse_range(r).ok_or(format!("bad range {r:?}"))?,
+                None => ((1, 1), (e.last_row().max(1), e.last_col().max(1))),
+            };
+            print!("{}", render(&e, (r0, c0), (r1, c1), &a.flags));
+            Ok(())
+        }
+        "sheets" => {
+            let file = a.pos.first().ok_or("usage: sk33p sheets FILE")?;
+            let e = open(file, &None)?;
+            for s in e.sheets() {
+                println!("{s}");
+            }
+            Ok(())
+        }
+        "convert" => {
+            let [input, output] = &a.pos[..] else { return Err("usage: sk33p convert IN OUT".into()) };
+            let mut e = open(input, &a.sheet)?;
+            e.save(Path::new(output))?;
+            eprintln!("wrote {output}");
+            Ok(())
+        }
+        _ => Err(format!("unknown command {cmd:?}\n\n{USAGE}")),
+    }
+}
+
+/// A plain-text grid, or CSV/TSV with --csv / --tsv.
+pub fn render(e: &Engine, (r0, c0): (usize, usize), (r1, c1): (usize, usize), flags: &[String]) -> String {
+    let sep = if flags.iter().any(|f| f == "--csv") {
+        Some(',')
+    } else if flags.iter().any(|f| f == "--tsv") {
+        Some('\t')
+    } else {
+        None
+    };
+    let mut out = String::new();
+    if let Some(sep) = sep {
+        for r in r0..=r1 {
+            let cells: Vec<String> = (c0..=c1)
+                .map(|c| {
+                    let v = e.display(r, c);
+                    if v.contains(sep) || v.contains('"') { format!("\"{}\"", v.replace('"', "\"\"")) } else { v }
+                })
+                .collect();
+            out.push_str(&cells.join(&sep.to_string()));
+            out.push('\n');
+        }
+        return out;
+    }
+    let grid: Vec<Vec<(String, Kind)>> =
+        (r0..=r1).map(|r| (c0..=c1).map(|c| (e.display(r, c), e.kind(r, c))).collect()).collect();
+    let widths: Vec<usize> = (0..=(c1 - c0))
+        .map(|i| {
+            let head = crate::engine::col_name(c0 + i).len();
+            grid.iter().map(|row| row[i].0.chars().count()).max().unwrap_or(0).max(head).min(40)
+        })
+        .collect();
+    let rw = r1.to_string().len();
+    out.push_str(&" ".repeat(rw));
+    for (i, w) in widths.iter().enumerate() {
+        out.push_str(&format!(" | {:^w$}", crate::engine::col_name(c0 + i), w = w));
+    }
+    out.push('\n');
+    for (ri, row) in grid.iter().enumerate() {
+        out.push_str(&format!("{:>rw$}", r0 + ri, rw = rw));
+        for (i, (v, k)) in row.iter().enumerate() {
+            let v: String = v.chars().take(widths[i]).collect();
+            if matches!(k, Kind::Number) {
+                out.push_str(&format!(" | {:>w$}", v, w = widths[i]));
+            } else {
+                out.push_str(&format!(" | {:<w$}", v, w = widths[i]));
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
