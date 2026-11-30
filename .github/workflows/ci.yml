@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
     strategy:
@@ -19,7 +23,7 @@ jobs:
             asset: sk33p-linux-x86_64
           - os: ubuntu-24.04-arm
             asset: sk33p-linux-aarch64
-          - os: macos-14
+          - os: macos-latest
             asset: sk33p-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
