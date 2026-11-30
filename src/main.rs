@@ -126,6 +126,11 @@ mod tests {
             let e = Engine::new().unwrap();
             let _e = crate::tui::mouse_flow_for_test(e);
         }
+        // Quitting and finding the command line (Ctrl+C twice, Esc hint, clickable hints).
+        {
+            let e = Engine::new().unwrap();
+            let _e = crate::tui::quit_flow_for_test(e);
+        }
 
         // Sort and filter without the TUI: CLI `sort` / `cat --where`, MCP `sort_range` / `read_range` `where`.
         {

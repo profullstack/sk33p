@@ -39,6 +39,14 @@ TUI keys: arrows or hjkl move, type or `=` to enter, Enter/F2 edit, Tab commit
 right, Del clear, Ctrl+Z / Ctrl+Y undo and redo, `[` `]` switch sheet, `<` `>`
 column width, `g` go to, `:w file.xlsx` save as, `:q` quit, `?` all keys.
 
+**Quitting:** Ctrl+Q, `:q` then Enter, or Ctrl+C twice (the first Ctrl+C copies).
+With unsaved changes it asks once; press it again, or `:q!` to discard.
+
+**Commands:** press `:` and the bottom line becomes `CMD :` — type the command
+there and press Enter: `:w report.xlsx` saves as, `:e other.xlsx` opens, `:q`
+quits, `:sort B desc`, `:filter C > 100`. Esc cancels. The key hints on the
+bottom line are buttons too: click `: cmd`, `^S save` or `^Q quit`.
+
 ## Mouse, selection, sort and filter
 
 - **Select:** click a cell, drag for a range, Shift+click to extend,
