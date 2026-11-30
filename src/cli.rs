@@ -10,7 +10,7 @@ USAGE
   sk33p eval FORMULA...                evaluate formulas: sk33p eval '=PMT(5%/12,360,-300000)'
   sk33p get FILE REF [-s SHEET]        print a cell's value (add --formula for its input)
   sk33p set FILE REF VALUE... [-s SHEET] [-o OUT]
-                                       write cells (REF VALUE pairs) and save (to OUT or FILE)
+                                       write cells (REF VALUE pairs) and save (to OUT or FILE; created if missing)
   sk33p cat FILE [RANGE] [-s SHEET] [--csv|--tsv]
                                        print a sheet or range as a grid, CSV or TSV
   sk33p sheets FILE                    list sheet names
@@ -87,7 +87,16 @@ pub fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
             if a.pos.len() < 3 || (a.pos.len() - 1) % 2 != 0 {
                 return Err("usage: sk33p set FILE REF VALUE [REF VALUE...] [-o OUT]".into());
             }
-            let mut e = open(&a.pos[0], &a.sheet)?;
+            // A missing FILE is created, like `write_cells` over MCP.
+            let mut e = if Path::new(&a.pos[0]).exists() {
+                open(&a.pos[0], &a.sheet)?
+            } else {
+                let mut e = Engine::new()?;
+                if let Some(s) = &a.sheet {
+                    e.rename_sheet(&e.active_sheet(), s)?;
+                }
+                e
+            };
             for pair in a.pos[1..].chunks(2) {
                 let (row, col) = parse_ref(&pair[0]).ok_or(format!("bad cell reference {:?}", pair[0]))?;
                 e.set(row, col, &pair[1])?;
