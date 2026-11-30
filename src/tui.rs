@@ -1,29 +1,41 @@
 //! The interactive grid, drawn with hqtui.
 use crate::engine::{cell_name, col_name, parse_ref, Engine, Kind};
+use crate::select::{Selection, Span, Summary};
+use crate::table::{self, Cond};
 use hqtui::prelude::*;
 use hqtui::surface::{BoxOptions, TextOptions};
 use hqtui::unicode::{fit, string_width};
 use hqtui::{MouseAction, MouseButton};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DEFAULT_COL_W: usize = 12;
 const HELP: &[(&str, &str)] = &[
     ("arrows / hjkl", "move the cursor"),
     ("PgUp PgDn Home End", "page / row start and end"),
     ("Ctrl+Home", "go to A1"),
-    ("Enter / F2", "edit the cell (Enter again commits, moves down)"),
+    ("Enter / F2 / double-click", "edit the cell (Enter again commits, moves down)"),
     ("type, or =", "replace the cell / start a formula"),
     ("Tab / Shift+Tab", "commit and move right / left"),
-    ("Esc", "cancel the edit"),
+    ("Esc", "cancel the edit; in the grid, collapse the selection"),
+    ("click / drag", "select a cell / a range"),
+    ("Ctrl or Alt+click", "add another range (macOS: Cmd never reaches the app)"),
+    ("Shift+click Shift+arrows", "extend the selection from the active cell"),
+    ("click A B C / 1 2 3", "select whole columns / rows (drag for several)"),
+    ("corner, Ctrl+A", "select the used range"),
+    ("wheel / Shift+wheel", "scroll rows / columns"),
+    ("Del", "clear the selected cells (one undo)"),
+    ("Ctrl+C  Ctrl+V", "copy the selection (TSV, also to the system clipboard) / paste"),
+    ("s  S  :sort B desc, C", "sort the selection or the table by the cursor column"),
+    ("f  :filter C > 100", "AutoFilter on/off; filter rows (= != > >= < <= contains)"),
+    (":filter off", "show every row again (filters never change data)"),
     ("Ctrl+K / [Ask]", "ask c0mpute for a formula from the edit line"),
     ("Enter, ?QUESTION, Enter", "same: a ?question is asked, never stored"),
     ("  answer", "lands in the edit line: Enter accepts, Esc drops"),
-    ("Del / Backspace", "clear the cell"),
     ("Ctrl+Z  Ctrl+Y", "undo / redo"),
-    ("Ctrl+C  Ctrl+V", "copy / paste a cell (terminal paste fills a block)"),
     ("[  ]", "previous / next sheet"),
     ("<  >", "narrow / widen the column"),
     ("g", "go to a cell"),
@@ -38,6 +50,10 @@ const HELP: &[(&str, &str)] = &[
 /// Width of the " [Ask] " button at the right end of the formula bar.
 const ASK_BTN: &str = " [Ask] ";
 const ASK_HINT: &str = "Ctrl+K ask ";
+/// Two presses on the same cell within this long are a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+/// The status-bar summary stops counting past this many cells.
+const SUMMARY_CAP: usize = 200_000;
 
 /// A question on its way to c0mpute. The answer lands in the edit line, never in a cell.
 struct Pending {
@@ -45,6 +61,20 @@ struct Pending {
     started: Instant,
     /// The edit line as it was, restored when the ask is cancelled or fails.
     buf: Vec<char>,
+}
+
+/// The internal clipboard: each cell's input and where it was copied from, so a
+/// pasted formula's relative references shift the way Excel's do.
+struct Clip {
+    cells: Vec<Vec<(String, usize, usize)>>,
+}
+
+/// An AutoFilter: the table (header row first) and the conditions. View only.
+struct Filter {
+    sheet: String,
+    rect: table::Rect,
+    conds: Vec<Cond>,
+    hidden: HashSet<usize>,
 }
 
 #[derive(PartialEq)]
@@ -70,7 +100,9 @@ struct State {
     message: String,
     message_is_error: bool,
     help: bool,
-    clipboard: Option<String>,
+    /// First help line shown (PgDn / PgUp page through the help).
+    help_top: usize,
+    clip: Option<Clip>,
     quit_armed: bool,
     quit: bool,
     // geometry from the last frame, for mouse hit testing and paging
@@ -78,8 +110,23 @@ struct State {
     grid_rows: usize,
     row_header_w: usize,
     visible_cols: Vec<(usize, usize, usize)>, // (col, x, width)
+    view_rows: Vec<usize>,
     width: usize,
     asking: Option<Pending>,
+    sel: Selection,
+    /// A left-button drag in progress, and what it selects.
+    drag: Option<Span>,
+    last_click: Option<(Instant, usize, usize)>,
+    /// Engine undo steps per user action (a sort or a paste is many cells, one Ctrl+Z).
+    undo_groups: Vec<usize>,
+    redo_groups: Vec<usize>,
+    filter: Option<Filter>,
+    /// Keep the cursor (or `focus`) on screen; off after a wheel scroll.
+    follow: bool,
+    /// The cell to keep on screen instead of the cursor (the moving end of Shift+arrows).
+    focus: Option<(usize, usize)>,
+    /// OSC 52 clipboard writes waiting for the terminal.
+    osc: Vec<String>,
 }
 
 /// Everything one frame needs, captured from the engine before drawing.
@@ -93,13 +140,18 @@ struct Snapshot {
     mode_label: &'static str,
     message: String,
     message_is_error: bool,
+    info: String,
     row: usize,
     col: usize,
-    top: usize,
+    rows: Vec<usize>,
     row_header_w: usize,
     cols: Vec<(usize, usize, usize)>,
     cells: Vec<Vec<(String, Kind)>>,
+    sel: Option<Selection>,
+    /// The AutoFilter header row, its columns, and the filtered columns.
+    filter_hdr: Option<(usize, usize, usize, Vec<usize>)>,
     help: bool,
+    help_top: usize,
     editing: bool,
     asking: bool,
 }
@@ -136,6 +188,13 @@ pub fn run(path: Option<PathBuf>) -> Result<(), String> {
         layout(&mut st, app.width(), app.height());
         let snap = snapshot(&st);
         app.draw(move |f| view(f.ui, snap)).map_err(|e| e.to_string())?;
+        if !st.osc.is_empty() {
+            let mut out = std::io::stdout();
+            for s in st.osc.drain(..) {
+                let _ = out.write_all(s.as_bytes());
+            }
+            let _ = out.flush();
+        }
     }
     app.restore();
     Ok(())
@@ -157,15 +216,26 @@ fn new_state(engine: Engine, path: Option<PathBuf>, message: String) -> State {
         message,
         message_is_error: false,
         help: false,
-        clipboard: None,
+        help_top: 0,
+        clip: None,
         quit_armed: false,
         quit: false,
         grid_y: 3,
         grid_rows: 20,
         row_header_w: 5,
         visible_cols: vec![],
+        view_rows: vec![],
         width: 80,
         asking: None,
+        sel: Selection::new(1, 1),
+        drag: None,
+        last_click: None,
+        undo_groups: vec![],
+        redo_groups: vec![],
+        filter: None,
+        follow: true,
+        focus: None,
+        osc: vec![],
     }
 }
 
@@ -173,21 +243,97 @@ fn col_w(st: &State, col: usize) -> usize {
     *st.widths.get(&(st.engine.active_sheet(), col)).unwrap_or(&DEFAULT_COL_W)
 }
 
+fn used(st: &State) -> (usize, usize) {
+    (st.engine.last_row(), st.engine.last_col())
+}
+
+fn hidden(st: &State, r: usize) -> bool {
+    st.filter.as_ref().is_some_and(|f| f.hidden.contains(&r))
+}
+
+/// Recompute the rows the filter hides (cheap: only filtered columns are read).
+fn refresh_filter(st: &mut State) {
+    let sheet = st.engine.active_sheet();
+    let Some(f) = &st.filter else { return };
+    if f.sheet != sheet {
+        st.filter = None;
+        return;
+    }
+    let (r0, _, r1, _) = f.rect;
+    let keep: HashSet<usize> = if f.conds.is_empty() {
+        (r0 + 1..=r1).collect()
+    } else {
+        table::matching_rows(r0 + 1, r1, &f.conds, |r, c| st.engine.display(r, c)).into_iter().collect()
+    };
+    let hide = (r0 + 1..=r1).filter(|r| !keep.contains(r)).collect();
+    if let Some(f) = &mut st.filter {
+        f.hidden = hide;
+    }
+}
+
+/// The nearest row at or after `r` in direction `dir` (+1 / -1) that the filter shows.
+fn visible_row(st: &State, r: usize, dir: isize) -> usize {
+    let mut x = r.max(1);
+    while hidden(st, x) {
+        let next = x as isize + dir;
+        if next < 1 {
+            return visible_row(st, r, 1);
+        }
+        x = next as usize;
+    }
+    x
+}
+
 /// Keep the cursor on screen and work out which rows and columns fit.
 fn layout(st: &mut State, width: usize, height: usize) {
     st.width = width;
     st.grid_y = 3; // title, formula bar, column header
     st.grid_rows = height.saturating_sub(st.grid_y + 1).max(1);
-    if st.row < st.top {
-        st.top = st.row;
+    refresh_filter(st);
+    if hidden(st, st.row) {
+        st.row = visible_row(st, st.row, 1);
     }
-    if st.row >= st.top + st.grid_rows {
-        st.top = st.row + 1 - st.grid_rows;
+    let (frow, fcol) = st.focus.unwrap_or((st.row, st.col));
+    if st.follow {
+        if frow < st.top {
+            st.top = frow;
+        }
+        // is `frow` within the first grid_rows shown rows from top?
+        let mut n = 0;
+        let mut r = st.top;
+        while r < frow && n < st.grid_rows {
+            if !hidden(st, r) {
+                n += 1;
+            }
+            r += 1;
+        }
+        if n >= st.grid_rows {
+            // walk back from frow to fill the screen
+            let (mut r, mut count) = (frow, 1);
+            while count < st.grid_rows && r > 1 {
+                r -= 1;
+                if !hidden(st, r) {
+                    count += 1;
+                }
+            }
+            st.top = r;
+        }
     }
-    st.row_header_w = (st.top + st.grid_rows).to_string().len().max(3) + 1;
-    if st.col < st.left {
-        st.left = st.col;
+    st.top = visible_row(st, st.top.max(1), 1);
+    st.view_rows.clear();
+    let mut r = st.top;
+    while st.view_rows.len() < st.grid_rows {
+        if !hidden(st, r) {
+            st.view_rows.push(r);
+        }
+        r += 1;
     }
+    let last_shown = *st.view_rows.last().unwrap_or(&st.top);
+    st.row_header_w = last_shown.to_string().len().max(3) + 1;
+    if st.follow && fcol < st.left {
+        st.left = fcol;
+    }
+    st.left = st.left.max(1);
     loop {
         let mut x = st.row_header_w;
         let mut cols = vec![];
@@ -199,13 +345,38 @@ fn layout(st: &mut State, width: usize, height: usize) {
             c += 1;
         }
         // the cursor column must be fully visible
-        let fully = cols.iter().any(|&(c, x, w)| c == st.col && x + w <= width);
-        if fully || st.left >= st.col {
+        let fully = cols.iter().any(|&(c, x, w)| c == fcol && x + w <= width);
+        if !st.follow || fully || st.left >= fcol {
             st.visible_cols = cols;
             break;
         }
         st.left += 1;
     }
+}
+
+/// `Sum=…  Avg=…  Count=…` for a selection of more than one cell.
+fn summary(st: &State) -> String {
+    if st.sel.is_single_cell() {
+        return String::new();
+    }
+    let cells = st.sel.cells(used(st));
+    let nums = cells
+        .iter()
+        .take(SUMMARY_CAP)
+        .filter(|&&(r, c)| st.engine.kind(r, c) == Kind::Number)
+        .filter_map(|&(r, c)| table::num(&st.engine.display(r, c)));
+    Summary::of(nums).line()
+}
+
+fn filter_status(st: &State) -> String {
+    let Some(f) = &st.filter else { return String::new() };
+    let (r0, c0, r1, c1) = f.rect;
+    let total = r1 - r0;
+    if f.conds.is_empty() {
+        return format!("AutoFilter {}:{}", cell_name(r0, c0), cell_name(r1, c1));
+    }
+    let what: Vec<String> = f.conds.iter().map(Cond::label).collect();
+    format!("Filter: {} ({} of {} rows)", what.join(" and "), total - f.hidden.len(), total)
 }
 
 fn snapshot(st: &State) -> Snapshot {
@@ -225,29 +396,34 @@ fn snapshot(st: &State) -> Snapshot {
         Mode::Edit => (st.message.clone(), "EDIT", st.message_is_error),
         Mode::Normal => (st.message.clone(), "READY", st.message_is_error),
     };
-    let cells = (0..st.grid_rows)
-        .map(|i| {
-            let r = st.top + i;
-            st.visible_cols.iter().map(|&(c, _, _)| (st.engine.display(r, c), st.engine.kind(r, c))).collect()
-        })
+    let cells = st
+        .view_rows
+        .iter()
+        .map(|&r| st.visible_cols.iter().map(|&(c, _, _)| (st.engine.display(r, c), st.engine.kind(r, c))).collect())
         .collect();
+    let single = st.sel.is_single_cell();
+    let info: Vec<String> = [filter_status(st), summary(st)].into_iter().filter(|s| !s.is_empty()).collect();
     Snapshot {
         title,
         sheets: st.engine.sheets(),
         active: st.engine.active_sheet(),
-        cell: cell_name(st.row, st.col),
+        cell: if single { cell_name(st.row, st.col) } else { st.sel.label() },
         bar,
         caret,
         mode_label,
         message,
         message_is_error: is_err,
+        info: info.join("   "),
         row: st.row,
         col: st.col,
-        top: st.top,
+        rows: st.view_rows.clone(),
         row_header_w: st.row_header_w,
         cols: st.visible_cols.clone(),
         cells,
+        sel: (!single).then(|| st.sel.clone()),
+        filter_hdr: st.filter.as_ref().map(|f| (f.rect.0, f.rect.1, f.rect.3, f.conds.iter().map(|c| c.col).collect())),
         help: st.help,
+        help_top: st.help_top,
         editing: st.mode == Mode::Edit,
         asking: st.asking.is_some(),
     }
@@ -260,6 +436,7 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
         let height = surface.height();
         let base = Style::new().with_fg(t.foreground).with_bg(t.background);
         surface.fill(&base);
+        let sel_bg = t.selection.mix(t.background, 0.45);
 
         // Title row: app, file, sheet tabs.
         let head = Style::new().with_bg(t.surface);
@@ -276,8 +453,8 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
             x += surface.text(x, 0, &format!(" {name} "), &opts) as isize + 1;
         }
 
-        // Formula bar.
-        let refw = 8.max(s.cell.len() + 2);
+        // Formula bar, with the name box showing the cell or the selection.
+        let refw = 8.max(s.cell.len() + 2).min(26.max(width / 4));
         surface.text(0, 1, &fit(&format!(" {}", s.cell), refw, Align::Left), &TextOptions::new().fg(t.accent).attrs(Attrs::BOLD));
         surface.text(refw as isize, 1, "│ ", &TextOptions::new().fg(t.border));
         let bx = refw as isize + 2;
@@ -317,15 +494,23 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
             }
         }
 
-        // Column headers.
+        // Column headers (the corner selects the used range).
         let hdr = Style::new().with_bg(t.surface).with_fg(t.muted);
         surface.fill_rect(0, 2, width, 1, &hdr, ' '.into());
+        let col_selected = |c: usize| s.sel.as_ref().is_some_and(|sel| sel.ranges.iter().any(|g| (g.cols().0..=g.cols().1).contains(&c)));
+        let row_selected = |r: usize| {
+            s.sel.as_ref().is_some_and(|sel| sel.ranges.iter().any(|g| g.span == Span::Cols || (g.rows().0..=g.rows().1).contains(&r)))
+        };
         for &(c, x, w) in &s.cols {
             let on = c == s.col;
-            let opts = TextOptions::new()
-                .fg(if on { t.accent } else { t.muted })
-                .bg(t.surface)
-                .attrs(if on { Attrs::BOLD } else { Attrs::NONE });
+            let opts = if col_selected(c) {
+                TextOptions::new().fg(t.foreground).bg(sel_bg).attrs(Attrs::BOLD)
+            } else {
+                TextOptions::new()
+                    .fg(if on { t.accent } else { t.muted })
+                    .bg(t.surface)
+                    .attrs(if on { Attrs::BOLD } else { Attrs::NONE })
+            };
             surface.text(x as isize, 2, &fit(&col_name(c), w, Align::Center), &opts);
         }
 
@@ -333,20 +518,21 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
         let grid_rows = height.saturating_sub(4);
         for (i, row_cells) in s.cells.iter().enumerate().take(grid_rows) {
             let y = 3 + i as isize;
-            let r = s.top + i;
+            let r = s.rows[i];
             let on = r == s.row;
-            surface.text(
-                0,
-                y,
-                &fit(&r.to_string(), s.row_header_w - 1, Align::Right),
-                &TextOptions::new()
+            let hdr_opts = if row_selected(r) {
+                TextOptions::new().fg(t.foreground).bg(sel_bg).attrs(Attrs::BOLD)
+            } else {
+                TextOptions::new()
                     .fg(if on { t.accent } else { t.muted })
                     .bg(t.surface)
-                    .attrs(if on { Attrs::BOLD } else { Attrs::NONE }),
-            );
+                    .attrs(if on { Attrs::BOLD } else { Attrs::NONE })
+            };
+            surface.text(0, y, &fit(&r.to_string(), s.row_header_w - 1, Align::Right), &hdr_opts);
             for (j, &(c, x, w)) in s.cols.iter().enumerate() {
                 let (v, k) = &row_cells[j];
                 let cursor = on && c == s.col;
+                let selected = s.sel.as_ref().is_some_and(|sel| sel.contains(r, c));
                 let align = match k {
                     Kind::Number => Align::Right,
                     Kind::Bool | Kind::Error => Align::Center,
@@ -355,43 +541,61 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
                 let fg = match k {
                     Kind::Error => t.danger,
                     Kind::Bool => t.warning,
-                    Kind::Number => t.foreground,
                     _ => t.foreground,
                 };
                 let opts = if cursor {
                     TextOptions::new().fg(t.selection_text).bg(t.selection).attrs(Attrs::BOLD)
+                } else if selected {
+                    TextOptions::new().fg(fg).bg(sel_bg)
                 } else if on || c == s.col {
                     TextOptions::new().fg(fg).bg(t.surface)
                 } else {
                     TextOptions::new().fg(fg)
                 };
                 let shown = if string_width(v) > w && matches!(k, Kind::Number) { "#".repeat(w) } else { fit(v, w, align) };
-                surface.text(x as isize, y, &shown, &TextOptions { ellipsis: Some(false), ..opts });
+                surface.text(x as isize, y, &shown, &TextOptions { ellipsis: Some(false), ..opts.clone() });
+                // AutoFilter button on the header row
+                if let Some((hr, c0, c1, ref filtered)) = s.filter_hdr {
+                    if r == hr && (c0..=c1).contains(&c) && w >= 2 {
+                        let active = filtered.contains(&c);
+                        let mark = TextOptions::new().fg(if active { t.warning } else { t.accent }).bg(opts.bg.unwrap_or(t.background));
+                        surface.text((x + w - 1) as isize, y, if active { "▼" } else { "▾" }, &mark);
+                    }
+                }
                 if x + w < width {
                     surface.text((x + w) as isize, y, "│", &TextOptions::new().fg(t.border));
                 }
             }
         }
 
-        // Status line.
+        // Status line: mode, message, filter + selection summary, key hints.
         let sy = height as isize - 1;
         let st = Style::new().with_bg(t.surface);
         surface.fill_rect(0, sy, width, 1, &st, ' '.into());
         let mx = surface.text(0, sy, &format!(" {} ", s.mode_label), &TextOptions::new().fg(t.background).bg(t.primary).attrs(Attrs::BOLD));
+        let hint = if s.info.is_empty() { "? help  ^K ask  ^S save  ^Q quit " } else { "? help " };
+        let hint_x = width.saturating_sub(hint.len());
+        surface.text(hint_x as isize, sy, hint, &TextOptions::new().fg(t.muted).bg(t.surface));
+        let mut msg_room = hint_x.saturating_sub(mx + 2);
+        if !s.info.is_empty() {
+            let iw = string_width(&s.info).min(hint_x.saturating_sub(mx + 4));
+            let ix = hint_x.saturating_sub(iw + 2);
+            surface.text(ix as isize, sy, &s.info, &TextOptions::new().fg(t.info).bg(t.surface).max_width(iw));
+            msg_room = ix.saturating_sub(mx + 2);
+        }
         let mfg = if s.message_is_error { t.danger } else { t.foreground };
-        surface.text(mx as isize + 1, sy, &s.message, &TextOptions::new().fg(mfg).bg(t.surface).max_width(width.saturating_sub(mx + 38)));
-        let hint = "? help  ^K ask  ^S save  ^Q quit ";
-        surface.text((width.saturating_sub(hint.len())) as isize, sy, hint, &TextOptions::new().fg(t.muted).bg(t.surface));
+        surface.text(mx as isize + 1, sy, &s.message, &TextOptions::new().fg(mfg).bg(t.surface).max_width(msg_room));
 
         if s.help {
-            let w = 84.min(width.saturating_sub(4));
+            let w = 92.min(width.saturating_sub(4));
             let h = (HELP.len() + 4).min(height.saturating_sub(2));
             let bx = ((width - w) / 2) as isize;
             let by = ((height - h) / 2) as isize;
-            let inner = surface
-                .sub(bx, by, w, h)
-                .draw_box(&BoxOptions::new().title(" sk33p keys ").footer(" any key closes ").bg(t.surface));
-            for (i, (k, d)) in HELP.iter().enumerate().take(inner.height()) {
+            let fits = h >= HELP.len() + 2;
+            let footer = if fits { " any key closes " } else { " PgDn more · PgUp back · any other key closes " };
+            let inner = surface.sub(bx, by, w, h).draw_box(&BoxOptions::new().title(" sk33p keys ").footer(footer).bg(t.surface));
+            let top = if fits { 0 } else { s.help_top.min(HELP.len().saturating_sub(inner.height())) };
+            for (i, (k, d)) in HELP.iter().skip(top).enumerate().take(inner.height()) {
                 let kw = inner.text(1, i as isize, &fit(k, 26, Align::Left), &TextOptions::new().fg(t.accent).bg(t.surface));
                 inner.text(kw as isize + 2, i as isize, d, &TextOptions::new().fg(t.foreground).bg(t.surface));
             }
@@ -408,9 +612,74 @@ fn err(st: &mut State, m: impl Into<String>) {
     st.message_is_error = true;
 }
 
+/// Move the cursor, stepping over rows the filter hides.
 fn move_to(st: &mut State, row: isize, col: isize) {
-    st.row = row.max(1) as usize;
+    let dir = if row < st.row as isize { -1 } else { 1 };
+    st.row = visible_row(st, row.max(1) as usize, dir);
     st.col = col.max(1) as usize;
+}
+
+/// Record `n` engine edits as one user action (one Ctrl+Z).
+fn record(st: &mut State, n: usize) {
+    if n > 0 {
+        st.undo_groups.push(n);
+        st.redo_groups.clear();
+        st.dirty = true;
+    }
+}
+
+/// Write cells as one undo step, skipping cells that already hold the text.
+fn set_cells(st: &mut State, cells: &[(usize, usize, String)]) -> Result<usize, String> {
+    let mut n = 0;
+    let mut res = Ok(());
+    for (r, c, text) in cells {
+        if st.engine.input(*r, *c) == *text {
+            continue;
+        }
+        match st.engine.set(*r, *c, text) {
+            Ok(()) => n += 1,
+            Err(e) => {
+                res = Err(e);
+                break;
+            }
+        }
+    }
+    record(st, n);
+    res.map(|_| n)
+}
+
+fn undo(st: &mut State) {
+    let n = st.undo_groups.pop().unwrap_or(1);
+    let done = (0..n).take_while(|_| st.engine.undo()).count();
+    if done > 0 {
+        st.redo_groups.push(done);
+        st.dirty = true;
+        info(st, if done > 1 { format!("undo ({done} cells)") } else { "undo".into() });
+    } else {
+        info(st, "nothing to undo");
+    }
+}
+
+fn redo(st: &mut State) {
+    let n = st.redo_groups.pop().unwrap_or(1);
+    let done = (0..n).take_while(|_| st.engine.redo()).count();
+    if done > 0 {
+        st.undo_groups.push(done);
+        st.dirty = true;
+        info(st, if done > 1 { format!("redo ({done} cells)") } else { "redo".into() });
+    } else {
+        info(st, "nothing to redo");
+    }
+}
+
+/// A fresh workbook or sheet: the old selection, filter and undo groups no longer apply.
+fn reset_view(st: &mut State) {
+    st.row = 1;
+    st.col = 1;
+    st.top = 1;
+    st.left = 1;
+    st.sel.select(1, 1);
+    st.filter = None;
 }
 
 fn start_edit(st: &mut State, initial: Option<String>) {
@@ -472,9 +741,8 @@ fn commit(st: &mut State) -> bool {
         start_ask(st);
         return false;
     }
-    match st.engine.set(st.row, st.col, &text) {
-        Ok(()) => {
-            st.dirty = true;
+    match set_cells(st, &[(st.row, st.col, text)]) {
+        Ok(_) => {
             st.mode = Mode::Normal;
             let v = st.engine.display(st.row, st.col);
             if st.engine.kind(st.row, st.col) == Kind::Error {
@@ -531,11 +799,57 @@ fn line_edit(st: &mut State, k: &KeyEvent) -> bool {
 
 fn handle(st: &mut State, ev: InputEvent) {
     match ev {
-        InputEvent::Key(k) => key(st, &k),
+        InputEvent::Key(k) => {
+            let before = (st.row, st.col, st.engine.active_sheet());
+            st.follow = true;
+            st.last_click = None;
+            let extending = matches!(k.key.as_str(), "shift+up" | "shift+down" | "shift+left" | "shift+right");
+            if !extending {
+                st.focus = None;
+            }
+            key(st, &k);
+            // moving the cursor with a key collapses the selection onto it
+            if (st.row, st.col) != (before.0, before.1) || st.engine.active_sheet() != before.2 {
+                st.sel.select(st.row, st.col);
+                st.focus = None;
+            }
+        }
         InputEvent::Paste(p) => paste(st, &p.text),
         InputEvent::Mouse(m) => mouse(st, &m),
         _ => {}
     }
+}
+
+/// The column under screen x: (col, x, width). The separator counts as its column.
+fn hit_col(st: &State, x: usize) -> Option<(usize, usize, usize)> {
+    st.visible_cols.iter().find(|&&(_, x0, w)| x >= x0 && x <= x0 + w).copied()
+}
+
+fn hit_row(st: &State, y: usize) -> Option<usize> {
+    y.checked_sub(st.grid_y).and_then(|i| st.view_rows.get(i).copied())
+}
+
+/// Where a drag at (x, y) points, one step past the edge when it leaves the grid
+/// (the layout then scrolls to keep it in view).
+fn drag_cell(st: &State, x: usize, y: usize) -> (usize, usize) {
+    let r = match hit_row(st, y) {
+        Some(r) => r,
+        None if y < st.grid_y => {
+            let first = *st.view_rows.first().unwrap_or(&1);
+            if first > 1 {
+                visible_row(st, first - 1, -1)
+            } else {
+                1
+            }
+        }
+        None => visible_row(st, st.view_rows.last().copied().unwrap_or(1) + 1, 1),
+    };
+    let c = match hit_col(st, x) {
+        Some((c, _, _)) => c,
+        None if x < st.row_header_w => st.visible_cols.first().map(|v| v.0).unwrap_or(1).saturating_sub(1).max(1),
+        None => st.visible_cols.last().map(|v| v.0 + 1).unwrap_or(1),
+    };
+    (r, c)
 }
 
 fn mouse(st: &mut State, m: &MouseEvent) {
@@ -556,31 +870,132 @@ fn mouse(st: &mut State, m: &MouseEvent) {
     if st.mode != Mode::Normal {
         return;
     }
-    if m.action == MouseAction::Scroll {
-        let d = 3 * m.scroll as isize;
-        if m.shift {
-            move_to(st, st.row as isize, st.col as isize + m.scroll as isize);
-        } else {
-            st.top = (st.top as isize + d).max(1) as usize;
-            move_to(st, st.row as isize + d, st.col as isize);
+    match m.action {
+        MouseAction::Scroll => {
+            // scroll the view; the cursor and selection stay where they are
+            st.follow = false;
+            if m.shift {
+                st.left = (st.left as isize + m.scroll as isize).max(1) as usize;
+            } else {
+                for _ in 0..3 {
+                    st.top = if m.scroll > 0 {
+                        visible_row(st, st.top + 1, 1)
+                    } else if st.top > 1 {
+                        visible_row(st, st.top - 1, -1)
+                    } else {
+                        1
+                    };
+                }
+            }
         }
-        return;
-    }
-    if m.action != MouseAction::Press || m.button != MouseButton::Left || m.y < st.grid_y {
-        return;
-    }
-    let row = st.top + (m.y - st.grid_y);
-    if let Some(&(c, _, _)) = st.visible_cols.iter().find(|&&(_, x, w)| m.x >= x && m.x <= x + w) {
-        if row == st.row && c == st.col {
-            start_edit(st, None);
-        } else {
-            st.row = row;
-            st.col = c;
+        MouseAction::Release => st.drag = None,
+        MouseAction::Drag if m.button == MouseButton::Left => {
+            let Some(span) = st.drag else { return };
+            let (r, c) = drag_cell(st, m.x, m.y);
+            let anchor = st.sel.current().anchor;
+            let (r, c) = match span {
+                Span::Cells => (r, c),
+                Span::Cols => (anchor.0, c),
+                Span::Rows => (r, anchor.1),
+            };
+            st.sel.extend_to(r, c);
+            st.follow = true;
+            st.focus = Some((r, c));
         }
+        MouseAction::Press if m.button == MouseButton::Left => press(st, m),
+        _ => {}
     }
 }
 
-/// Terminal paste: tab/comma separated lines fill a block from the cursor.
+/// Left press: Ctrl/Alt add a range, Shift extends the current one, plain selects.
+fn press(st: &mut State, m: &MouseEvent) {
+    let add = m.ctrl || m.alt;
+    let extend = m.shift && !add;
+    let hdr_y = st.grid_y - 1;
+    st.focus = None;
+    st.follow = true;
+    // the corner: the used range
+    if m.y == hdr_y && m.x < st.row_header_w {
+        let u = used(st);
+        st.sel.select_all(u);
+        st.drag = None;
+        return;
+    }
+    // a column letter
+    if m.y == hdr_y {
+        let Some((c, _, _)) = hit_col(st, m.x) else { return };
+        let r = st.view_rows.first().copied().unwrap_or(st.top);
+        span_press(st, Span::Cols, r, c, add, extend);
+        return;
+    }
+    if m.y < st.grid_y {
+        return;
+    }
+    let Some(r) = hit_row(st, m.y) else { return };
+    // a row number
+    if m.x < st.row_header_w {
+        let c = st.visible_cols.first().map(|v| v.0).unwrap_or(st.left);
+        span_press(st, Span::Rows, r, c, add, extend);
+        return;
+    }
+    let Some((c, x0, w)) = hit_col(st, m.x) else { return };
+    // the AutoFilter ▾ on the header row opens a prefilled :filter prompt
+    if let Some(f) = &st.filter {
+        if r == f.rect.0 && (f.rect.1..=f.rect.3).contains(&c) && w >= 2 && m.x == x0 + w - 1 && !add && !extend {
+            let line = format!("filter {} ", col_name(c));
+            st.mode = Mode::Command;
+            st.buf = line.chars().collect();
+            st.caret = st.buf.len();
+            return;
+        }
+    }
+    if extend {
+        st.sel.extend_to(r, c);
+        st.drag = Some(st.sel.current().span);
+        return;
+    }
+    if add {
+        st.sel.add(Span::Cells, r, c);
+        st.row = r;
+        st.col = c;
+        st.drag = Some(Span::Cells);
+        return;
+    }
+    let now = Instant::now();
+    let double = st.last_click.is_some_and(|(t, lr, lc)| (lr, lc) == (r, c) && now.duration_since(t) <= DOUBLE_CLICK);
+    st.row = r;
+    st.col = c;
+    st.sel.select(r, c);
+    if double {
+        st.last_click = None;
+        st.drag = None;
+        start_edit(st, None);
+        return;
+    }
+    st.last_click = Some((now, r, c));
+    st.drag = Some(Span::Cells);
+}
+
+fn span_press(st: &mut State, span: Span, r: usize, c: usize, add: bool, extend: bool) {
+    let cur = *st.sel.current();
+    if extend && cur.span == span {
+        match span {
+            Span::Cols => st.sel.extend_to(cur.anchor.0, c),
+            _ => st.sel.extend_to(r, cur.anchor.1),
+        }
+    } else {
+        if add {
+            st.sel.add(span, r, c);
+        } else {
+            st.sel.select_span(span, r, c);
+        }
+        st.row = r;
+        st.col = c;
+    }
+    st.drag = Some(span);
+}
+
+/// Terminal paste: tab/comma separated lines fill a block from the cursor (one undo step).
 fn paste(st: &mut State, text: &str) {
     if st.mode != Mode::Normal {
         for c in text.chars().filter(|c| *c != '\n' && *c != '\r') {
@@ -589,24 +1004,195 @@ fn paste(st: &mut State, text: &str) {
         }
         return;
     }
-    let lines: Vec<&str> = text.lines().collect();
-    let sep = if text.contains('\t') { '\t' } else { ',' };
-    let mut n = 0;
-    for (i, line) in lines.iter().enumerate() {
-        let fields: Vec<&str> = if lines.len() == 1 && !line.contains(sep) { vec![line] } else { line.split(sep).collect() };
-        for (j, f) in fields.iter().enumerate() {
-            if st.engine.set(st.row + i, st.col + j, f.trim()).is_ok() {
-                n += 1;
-            }
+    let grid = table::parse_tsv(text);
+    let cells: Vec<(usize, usize, String)> = grid
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| row.iter().enumerate().map(move |(j, v)| (i, j, v.clone())))
+        .map(|(i, j, v)| (st.row + i, st.col + j, v))
+        .collect();
+    let res = set_cells(st, &cells);
+    select_block(st, grid.len(), grid.iter().map(Vec::len).max().unwrap_or(1));
+    match res {
+        Ok(_) => info(st, format!("pasted {} cells", cells.len())),
+        Err(e) => err(st, e),
+    }
+}
+
+/// Select `h` x `w` cells from the cursor (after a paste).
+fn select_block(st: &mut State, h: usize, w: usize) {
+    st.sel.select(st.row, st.col);
+    st.sel.extend_to(st.row + h.max(1) - 1, st.col + w.max(1) - 1);
+}
+
+/// Ctrl+C: the selection as TSV, to the system clipboard (OSC 52) and the internal one.
+fn copy(st: &mut State) {
+    let u = used(st);
+    let mut rects: Vec<table::Rect> = st.sel.ranges.iter().map(|g| g.rect(u)).collect();
+    let grid: Vec<Vec<(usize, usize)>> = if rects.iter().all(|r| (r.0, r.2) == (rects[0].0, rects[0].2)) {
+        // ranges side by side (or just one): their columns, left to right
+        rects.sort_by_key(|r| r.1);
+        (rects[0].0..=rects[0].2).map(|row| rects.iter().flat_map(|g| (g.1..=g.3).map(move |c| (row, c))).collect()).collect()
+    } else if rects.iter().all(|r| (r.1, r.3) == (rects[0].1, rects[0].3)) {
+        rects.sort_by_key(|r| r.0);
+        rects.iter().flat_map(|g| (g.0..=g.2).map(move |row| (g.1..=g.3).map(|c| (row, c)).collect())).collect()
+    } else {
+        err(st, "can't copy ranges that share neither rows nor columns");
+        return;
+    };
+    let shown: Vec<Vec<String>> = grid.iter().map(|row| row.iter().map(|&(r, c)| st.engine.display(r, c)).collect()).collect();
+    let tsv = table::to_tsv(&shown);
+    st.osc.push(table::osc52(&tsv));
+    st.clip = Some(Clip { cells: grid.iter().map(|row| row.iter().map(|&(r, c)| (st.engine.input(r, c), r, c)).collect()).collect() });
+    let (h, w) = (grid.len(), grid.first().map(Vec::len).unwrap_or(0));
+    info(st, format!("copied {} ({h}x{w}) as TSV", st.sel.label()));
+}
+
+/// Ctrl+V: the internal clipboard at the cursor; formulas shift like Excel's.
+fn paste_clip(st: &mut State) {
+    let Some(clip) = &st.clip else {
+        info(st, "nothing copied yet (your terminal's paste works too)");
+        return;
+    };
+    let (r0, c0) = (st.row, st.col);
+    let cells: Vec<(usize, usize, String)> = clip
+        .cells
+        .iter()
+        .enumerate()
+        .flat_map(|(i, row)| {
+            row.iter().enumerate().map(move |(j, (text, sr, sc))| {
+                let (dr, dc) = (r0 + i, c0 + j);
+                let text = if text.starts_with('=') { table::shift_refs(text, dr as isize - *sr as isize, dc as isize - *sc as isize) } else { text.clone() };
+                (dr, dc, text)
+            })
+        })
+        .collect();
+    let (h, w) = (clip.cells.len(), clip.cells.first().map(Vec::len).unwrap_or(1));
+    let res = set_cells(st, &cells);
+    select_block(st, h, w);
+    match res {
+        Ok(_) => info(st, format!("pasted {h}x{w} at {}", cell_name(r0, c0))),
+        Err(e) => err(st, e),
+    }
+}
+
+/// Del: clear every selected cell (one undo step).
+fn clear_selection(st: &mut State) {
+    let cells: Vec<(usize, usize, String)> = st.sel.cells(used(st)).into_iter().map(|(r, c)| (r, c, String::new())).collect();
+    match set_cells(st, &cells) {
+        Ok(n) if cells.len() > 1 => info(st, format!("cleared {n} cells")),
+        Ok(_) => {}
+        Err(e) => err(st, e),
+    }
+}
+
+/// The table around the cursor (Excel's current region), or None on an empty island.
+fn region_at_cursor(st: &State) -> Option<table::Rect> {
+    let e = &st.engine;
+    let rect = table::data_region(st.row, st.col, used(st), |r, c| e.kind(r, c) != Kind::Empty);
+    let lone_empty = rect.0 == rect.2 && rect.1 == rect.3 && e.kind(st.row, st.col) == Kind::Empty;
+    (!lone_empty).then_some(rect)
+}
+
+/// What a sort or filter works on: the selected range, else the AutoFilter table
+/// under the cursor, else the table around the cursor.
+fn target(st: &State, what: &str) -> Result<(table::Rect, Option<bool>), String> {
+    if st.sel.ranges.len() > 1 {
+        return Err(format!("{what} works on one range: Esc, then select one"));
+    }
+    if !st.sel.is_single_cell() {
+        return Ok((st.sel.current().rect(used(st)), None));
+    }
+    if let Some(f) = &st.filter {
+        let (r0, c0, r1, c1) = f.rect;
+        if (r0..=r1).contains(&st.row) && (c0..=c1).contains(&st.col) {
+            return Ok((f.rect, Some(true)));
         }
     }
-    st.dirty = true;
-    info(st, format!("pasted {n} cells"));
+    region_at_cursor(st).map(|r| (r, None)).ok_or(format!("nothing to {what} here: put the cursor in a table"))
+}
+
+/// `s` / `S` / `:sort SPEC`.
+fn sort(st: &mut State, spec: &str) -> Result<String, String> {
+    let (rect, implied_header) = target(st, "sort")?;
+    let (r0, c0, r1, c1) = rect;
+    let default_col = if (c0..=c1).contains(&st.col) { st.col } else { c0 };
+    let (keys, header) = table::parse_sort_spec(spec, default_col)?;
+    let res = table::sort_range(&mut st.engine, rect, &keys, header.or(implied_header));
+    let done = res?;
+    record(st, done.writes);
+    let by: Vec<String> = keys.iter().map(|k| format!("{} {}", col_name(k.col), if k.desc { "descending" } else { "ascending" })).collect();
+    let (d0, _, _, _) = done.rect;
+    let head = if done.header { format!(", header row {r0} kept") } else { String::new() };
+    Ok(format!("sorted {}:{} by {}{head}", cell_name(d0, c0), cell_name(r1, c1), by.join(", ")))
+}
+
+/// `f`: AutoFilter on the table under the cursor, or off.
+fn toggle_filter(st: &mut State) {
+    if st.filter.take().is_some() {
+        info(st, "filter off: every row shown");
+        return;
+    }
+    match target(st, "filter") {
+        Ok((rect, _)) => {
+            st.filter = Some(Filter { sheet: st.engine.active_sheet(), rect, conds: vec![], hidden: HashSet::new() });
+            let (r0, c0, r1, c1) = rect;
+            info(st, format!("AutoFilter on {}:{}: click a ▾ or :filter C > 100", cell_name(r0, c0), cell_name(r1, c1)));
+        }
+        Err(e) => err(st, e),
+    }
+}
+
+/// `:filter C > 100`, `:filter A contains widget`, `:filter C off`, `:filter off`.
+fn filter_cmd(st: &mut State, arg: &str) -> Result<String, String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    match words.as_slice() {
+        [] => {
+            let s = filter_status(st);
+            return Ok(if s.is_empty() { "usage: :filter C > 100 | :filter A contains x | :filter off".into() } else { s });
+        }
+        ["off"] | ["clear"] => {
+            st.filter = None;
+            return Ok("filter off: every row shown".into());
+        }
+        [c, "off"] => {
+            let col = table::parse_col(c).ok_or(format!("not a column: {c}"))?;
+            if let Some(f) = &mut st.filter {
+                f.conds.retain(|x| x.col != col);
+            }
+            refresh_filter(st);
+            return Ok(filter_status(st));
+        }
+        _ => {}
+    }
+    let cond = table::parse_cond(arg)?;
+    let rect = match &st.filter {
+        Some(f) => f.rect,
+        None => target(st, "filter")?.0,
+    };
+    let (r0, c0, r1, c1) = rect;
+    if !(c0..=c1).contains(&cond.col) {
+        return Err(format!("column {} is outside the table {}:{}", col_name(cond.col), cell_name(r0, c0), cell_name(r1, c1)));
+    }
+    let sheet = st.engine.active_sheet();
+    st.filter.get_or_insert_with(|| Filter { sheet, rect, conds: vec![], hidden: HashSet::new() }).conds.push(cond);
+    refresh_filter(st);
+    if hidden(st, st.row) {
+        move_to(st, st.row as isize, st.col as isize);
+    }
+    Ok(filter_status(st))
 }
 
 fn key(st: &mut State, k: &KeyEvent) {
     if st.help {
-        st.help = false;
+        match k.key.as_str() {
+            "pagedown" | "down" | "j" | "space" => st.help_top = (st.help_top + st.grid_rows.saturating_sub(4).max(1)).min(HELP.len().saturating_sub(1)),
+            "pageup" | "up" | "k" => st.help_top = st.help_top.saturating_sub(st.grid_rows.saturating_sub(4).max(1)),
+            _ => {
+                st.help = false;
+                st.help_top = 0;
+            }
+        }
         return;
     }
     if k.key != "ctrl+q" {
@@ -690,44 +1276,43 @@ fn normal_key(st: &mut State, k: &KeyEvent) {
         "end" | "$" => move_to(st, r, st.engine.last_col().max(1) as isize),
         "ctrl+home" => move_to(st, 1, 1),
         "ctrl+end" => move_to(st, st.engine.last_row().max(1) as isize, st.engine.last_col().max(1) as isize),
+        "shift+up" | "shift+down" | "shift+left" | "shift+right" => {
+            let (dr, dc) = match k.name.as_str() {
+                "up" => (-1, 0),
+                "down" => (1, 0),
+                "left" => (0, -1),
+                _ => (0, 1),
+            };
+            let (er, ec) = st.sel.current().extent;
+            let nr = if dr == 0 { er } else { visible_row(st, (er as isize + dr).max(1) as usize, dr) };
+            let nc = (ec as isize + dc).max(1) as usize;
+            st.sel.extend_to(nr, nc);
+            st.focus = Some((nr, nc));
+        }
+        "ctrl+a" => {
+            let u = used(st);
+            st.sel.select_all(u);
+        }
+        "escape" => {
+            st.sel.select(st.row, st.col);
+            st.drag = None;
+            info(st, "");
+        }
         "enter" | "f2" => start_edit(st, None),
         "ctrl+k" => ask_key_normal(st),
-        "delete" | "backspace" => {
-            if let Err(e) = st.engine.set(st.row, st.col, "") {
-                err(st, e);
-            } else {
-                st.dirty = true;
+        "delete" | "backspace" => clear_selection(st),
+        "ctrl+z" | "u" => undo(st),
+        "ctrl+y" | "ctrl+r" => redo(st),
+        "ctrl+c" => copy(st),
+        "ctrl+v" => paste_clip(st),
+        "s" | "S" => {
+            let spec = if k.key == "S" { "desc" } else { "" };
+            match sort(st, spec) {
+                Ok(m) => info(st, m),
+                Err(e) => err(st, e),
             }
         }
-        "ctrl+z" | "u" => {
-            if st.engine.undo() {
-                st.dirty = true;
-                info(st, "undo");
-            } else {
-                info(st, "nothing to undo");
-            }
-        }
-        "ctrl+y" | "ctrl+r" => {
-            if st.engine.redo() {
-                st.dirty = true;
-                info(st, "redo");
-            } else {
-                info(st, "nothing to redo");
-            }
-        }
-        "ctrl+c" => {
-            st.clipboard = Some(st.engine.input(st.row, st.col));
-            info(st, format!("copied {}", cell_name(st.row, st.col)));
-        }
-        "ctrl+v" => {
-            if let Some(t) = st.clipboard.clone() {
-                if let Err(e) = st.engine.set(st.row, st.col, &t) {
-                    err(st, e);
-                } else {
-                    st.dirty = true;
-                }
-            }
-        }
+        "f" => toggle_filter(st),
         "ctrl+s" => command(st, "w"),
         "ctrl+q" => {
             if st.dirty && !st.quit_armed {
@@ -781,10 +1366,7 @@ fn cycle_sheet(st: &mut State, d: isize) {
     let i = sheets.iter().position(|s| *s == cur).unwrap_or(0) as isize;
     let next = &sheets[((i + d).rem_euclid(sheets.len() as isize)) as usize];
     let _ = st.engine.set_active_sheet(next);
-    st.row = 1;
-    st.col = 1;
-    st.top = 1;
-    st.left = 1;
+    reset_view(st);
     info(st, format!("sheet {next}"));
 }
 
@@ -834,8 +1416,9 @@ fn command(st: &mut State, line: &str) {
                 st.engine.load(&p).map(|_| {
                     st.path = Some(p.clone());
                     st.dirty = false;
-                    st.row = 1;
-                    st.col = 1;
+                    st.undo_groups.clear();
+                    st.redo_groups.clear();
+                    reset_view(st);
                     format!("opened {}", p.display())
                 })
             }
@@ -848,6 +1431,9 @@ fn command(st: &mut State, line: &str) {
         "new" => {
             st.path = if arg.is_empty() { None } else { Some(PathBuf::from(arg)) };
             st.dirty = false;
+            st.undo_groups.clear();
+            st.redo_groups.clear();
+            reset_view(st);
             st.engine.new_book().map(|_| "new workbook".into())
         }
         "goto" | "go" => match parse_ref(arg) {
@@ -859,28 +1445,29 @@ fn command(st: &mut State, line: &str) {
             None => Err(format!("not a cell reference: {arg}")),
         },
         "sheet" => st.engine.set_active_sheet(arg).map(|_| {
-            st.row = 1;
-            st.col = 1;
+            reset_view(st);
             format!("sheet {arg}")
         }),
         "addsheet" => {
             let name = if arg.is_empty() { format!("Sheet{}", st.engine.sheets().len() + 1) } else { arg.to_string() };
             st.engine.add_sheet(&name).and_then(|_| st.engine.set_active_sheet(&name)).map(|_| {
-                st.dirty = true;
+                record(st, 1);
+                reset_view(st);
                 format!("added {name}")
             })
         }
         "delsheet" => {
             let name = if arg.is_empty() { st.engine.active_sheet() } else { arg.to_string() };
             st.engine.delete_sheet(&name).map(|_| {
-                st.dirty = true;
+                record(st, 1);
+                reset_view(st);
                 format!("deleted {name}")
             })
         }
         "rename" => {
             let cur = st.engine.active_sheet();
             st.engine.rename_sheet(&cur, arg).map(|_| {
-                st.dirty = true;
+                record(st, 1);
                 format!("renamed to {arg}")
             })
         }
@@ -888,6 +1475,8 @@ fn command(st: &mut State, line: &str) {
         "dr" => st.engine.delete_rows(st.row, 1).map(|_| "row deleted".into()),
         "ic" => st.engine.insert_cols(st.col, 1).map(|_| "column inserted".into()),
         "dc" => st.engine.delete_cols(st.col, 1).map(|_| "column deleted".into()),
+        "sort" => sort(st, arg),
+        "filter" => filter_cmd(st, arg),
         "recalc" => {
             st.engine.recalc();
             Ok("recalculated".into())
@@ -908,7 +1497,7 @@ fn command(st: &mut State, line: &str) {
         }
     };
     if matches!(cmd, "ir" | "dr" | "ic" | "dc") && res.is_ok() {
-        st.dirty = true;
+        record(st, 1);
     }
     match res {
         Ok(m) => info(st, m),
@@ -1055,5 +1644,252 @@ pub(crate) fn ask_flow_for_test(engine: Engine) -> Engine {
     assert!(st.message_is_error && st.message.contains("daily limit reached") && st.message.contains("/key"), "{}", st.message);
     assert_eq!(st.buf.iter().collect::<String>(), "?fail please", "the question is kept after an error");
     assert_eq!(st.engine.input(4, 1), "");
+    st.engine
+}
+
+/// Drive selection, sort, filter and the clipboard headlessly through the real
+/// input parser (SGR mouse reports and key bytes, as a terminal sends them).
+#[cfg(test)]
+pub(crate) fn mouse_flow_for_test(mut engine: Engine) -> Engine {
+    use hqtui::InputParser;
+    // item / qty / price / total, with row-local formulas in D
+    let rows = [["item", "qty", "price", ""], ["widget", "4", "12.5", ""], ["gadget", "2", "40", ""], ["gizmo", "10", "3", ""], ["doohickey", "1", "150", ""]];
+    for (i, row) in rows.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            engine.set(i + 1, j + 1, v).unwrap();
+        }
+    }
+    engine.set(1, 4, "total").unwrap();
+    for r in 2..=5 {
+        engine.set(r, 4, &format!("=B{r}*C{r}")).unwrap();
+    }
+    let (w, h) = (100, 20);
+    let mut st = new_state(engine, None, String::new());
+    layout(&mut st, w, h);
+    let feed = |st: &mut State, raw: &str| {
+        for ev in InputParser::new().parse(raw) {
+            handle(st, ev);
+        }
+        layout(st, w, h);
+    };
+    let esc = |st: &mut State| {
+        handle(st, InputEvent::Key(KeyEvent { name: "escape".into(), ctrl: false, alt: false, shift: false, char: None, key: "escape".into(), raw: "\x1b".into() }));
+        layout(st, w, h);
+    };
+    // screen position (0-based) of a cell's first character
+    let at = |st: &State, r: usize, c: usize| -> (usize, usize) {
+        let x = st.visible_cols.iter().find(|v| v.0 == c).unwrap().1;
+        let y = st.grid_y + st.view_rows.iter().position(|&v| v == r).unwrap();
+        (x, y)
+    };
+    let sgr = |code: u32, (x, y): (usize, usize), press: bool| format!("\x1b[<{code};{};{}{}", x + 1, y + 1, if press { 'M' } else { 'm' });
+    let click = |st: &mut State, code: u32, xy: (usize, usize)| {
+        let raw = sgr(code, xy, true) + &sgr(code & !32, xy, false);
+        feed(st, &raw);
+    };
+    let screen = |st: &mut State| {
+        layout(st, w, h);
+        let snap = snapshot(st);
+        hqtui::testing::render_to_screen(w, h, "dark", move |ui| view(ui, snap))
+    };
+    let label = |st: &State| st.sel.label();
+
+    // press B2, drag to C4, release
+    let b2 = at(&st, 2, 2);
+    let c4 = at(&st, 4, 3);
+    feed(&mut st, &(sgr(0, b2, true) + &sgr(32, c4, true) + &sgr(0, c4, false)));
+    assert_eq!(label(&st), "B2:C4");
+    assert_eq!((st.row, st.col), (2, 2), "the active cell stays at the anchor");
+    assert!(st.drag.is_none());
+    let scr = screen(&mut st);
+    let text = scr.text();
+    assert!(text.contains(" B2:C4"), "name box shows the selection:\n{text}");
+    assert!(text.contains("Sum=71.5") && text.contains("Count=6"), "status summary:\n{text}");
+    // selected cells get their own background, distinct from plain cells and the cursor
+    let (sx, sy) = at(&st, 3, 3);
+    let (px, py) = at(&st, 5, 1);
+    let (cx, cy) = at(&st, 2, 2);
+    let (sel_bg, plain_bg, cur_bg) = (scr.cell(sx, sy).bg, scr.cell(px, py).bg, scr.cell(cx, cy).bg);
+    assert!(sel_bg != plain_bg && sel_bg != cur_bg, "{sel_bg:?} {plain_bg:?} {cur_bg:?}");
+
+    // Ctrl+click adds, Alt+click adds, Shift+click extends the current range
+    let d5 = at(&st, 5, 4);
+    click(&mut st, 16, d5);
+    assert_eq!(label(&st), "B2:C4, D5");
+    assert_eq!((st.row, st.col), (5, 4));
+    let a1 = at(&st, 1, 1);
+    click(&mut st, 8, a1);
+    assert_eq!(label(&st), "B2:C4, D5, A1");
+    let b3 = at(&st, 3, 2);
+    click(&mut st, 4, b3);
+    assert_eq!(label(&st), "B2:C4, D5, A1:B3");
+    // overlapping cells count once: B2:C4 + D5 + A1:B3 → numbers B2 B3 B4 C2 C3 C4 D5
+    assert!(summary(&st).starts_with("Sum=221.5"), "{}", summary(&st));
+
+    // column letters, drag across them, Ctrl+click another; row numbers; the corner
+    let hdr = |st: &State, c: usize| (st.visible_cols.iter().find(|v| v.0 == c).unwrap().1 + 1, st.grid_y - 1);
+    let (hc, hd, ha) = (hdr(&st, 3), hdr(&st, 4), hdr(&st, 1));
+    feed(&mut st, &(sgr(0, hc, true) + &sgr(32, hd, true) + &sgr(0, hd, false)));
+    assert_eq!(label(&st), "C:D");
+    click(&mut st, 16, ha);
+    assert_eq!(label(&st), "C:D, A:A");
+    assert!(screen(&mut st).text().contains(" C:D, A:A"));
+    let row3 = (1, at(&st, 3, 1).1);
+    click(&mut st, 0, row3);
+    assert_eq!(label(&st), "3:3");
+    let corner = (0, st.grid_y - 1);
+    click(&mut st, 0, corner);
+    assert_eq!(label(&st), "A1:D5");
+    esc(&mut st);
+    assert!(st.sel.is_single_cell());
+
+    // keyboard: Shift+arrows extend from the active cell, Ctrl+A selects all, arrows collapse
+    let b2 = at(&st, 2, 2);
+    st.last_click = None;
+    click(&mut st, 0, b2);
+    feed(&mut st, "\x1b[1;2B\x1b[1;2B\x1b[1;2C");
+    assert_eq!(label(&st), "B2:C4");
+    assert_eq!((st.row, st.col), (2, 2));
+    feed(&mut st, "\x01");
+    assert_eq!(label(&st), "A1:D5");
+    feed(&mut st, "\x1b[B");
+    assert!(st.sel.is_single_cell() && (st.row, st.col) == (3, 2));
+
+    // double-click edits
+    let c3 = at(&st, 3, 3);
+    click(&mut st, 0, c3);
+    assert!(st.mode == Mode::Normal, "one click selects");
+    click(&mut st, 0, c3);
+    assert!(st.mode == Mode::Edit, "a second click on the same cell edits");
+    assert_eq!(st.buf.iter().collect::<String>(), "40");
+    esc(&mut st);
+    assert!(st.mode == Mode::Normal);
+
+    // wheel scrolls the view, not the cursor; Shift+wheel scrolls columns
+    feed(&mut st, &sgr(65, (10, 10), true));
+    assert_eq!(st.top, 4);
+    assert_eq!((st.row, st.col), (3, 3));
+    feed(&mut st, &sgr(64, (10, 10), true));
+    assert_eq!(st.top, 1);
+    feed(&mut st, &sgr(69, (10, 10), true));
+    assert_eq!(st.left, 2);
+    feed(&mut st, &sgr(68, (10, 10), true));
+    assert_eq!(st.left, 1);
+
+    // Del clears the whole selection; one Ctrl+Z restores it all
+    st.engine.set(9, 1, "keep").unwrap();
+    st.undo_groups.push(1);
+    let b2 = at(&st, 2, 2);
+    let c3 = at(&st, 3, 3);
+    feed(&mut st, &(sgr(0, b2, true) + &sgr(32, c3, true) + &sgr(0, c3, false)));
+    feed(&mut st, "\x1b[3~");
+    assert_eq!((st.engine.input(2, 2), st.engine.input(3, 3)), (String::new(), String::new()));
+    assert_eq!(st.message, "cleared 4 cells");
+    feed(&mut st, "\x1a");
+    assert_eq!((st.engine.input(2, 2), st.engine.input(2, 3), st.engine.input(3, 2), st.engine.input(3, 3)), ("4".into(), "12.5".into(), "2".into(), "40".into()));
+    assert_eq!(st.engine.input(9, 1), "keep", "one Ctrl+Z undoes one action");
+    feed(&mut st, "\x19");
+    assert_eq!(st.engine.input(2, 2), "", "Ctrl+Y redoes the clear");
+    feed(&mut st, "\x1a");
+    assert_eq!(st.engine.input(2, 2), "4");
+
+    // Ctrl+C copies TSV (OSC 52 + internal); Ctrl+V pastes at the cursor, formulas shifted
+    let a2 = at(&st, 2, 1);
+    let d3 = at(&st, 3, 4);
+    feed(&mut st, &(sgr(0, a2, true) + &sgr(32, d3, true) + &sgr(0, d3, false)));
+    feed(&mut st, "\x03");
+    assert_eq!(st.osc, vec![table::osc52("widget\t4\t12.5\t50\ngadget\t2\t40\t80\n")]);
+    st.osc.clear();
+    feed(&mut st, ":goto F7\r");
+    assert_eq!((st.row, st.col), (7, 6));
+    feed(&mut st, "\x16");
+    assert_eq!(st.engine.input(7, 6), "widget");
+    assert_eq!(st.engine.input(8, 9), "=G8*H8", "relative refs shift with the paste");
+    assert_eq!(st.engine.display(8, 9), "80");
+    assert_eq!(label(&st), "F7:I8");
+    feed(&mut st, "\x1a");
+    assert_eq!((st.engine.input(7, 6), st.engine.input(8, 9)), (String::new(), String::new()), "the paste is one undo step");
+    // a bracketed terminal paste is one undo step too
+    feed(&mut st, "\x1b[200~x\t1\ny\t2\x1b[201~");
+    assert_eq!((st.engine.input(7, 6), st.engine.input(8, 7)), ("x".into(), "2".into()));
+    feed(&mut st, "\x1a");
+    assert_eq!((st.engine.input(7, 6), st.engine.input(8, 7)), (String::new(), String::new()));
+
+    // sort: cursor in the price column, S = descending; header detected and kept
+    feed(&mut st, ":goto C3\r");
+    feed(&mut st, "S");
+    let col_a = |st: &State| (2..=5).map(|r| st.engine.display(r, 1)).collect::<Vec<_>>();
+    assert_eq!(col_a(&st), ["doohickey", "gadget", "widget", "gizmo"], "{}", st.message);
+    assert_eq!(st.engine.display(1, 1), "item");
+    assert_eq!(st.engine.input(2, 4), "=B2*C2", "row-local formulas move with their row");
+    assert_eq!(st.engine.display(2, 4), "150");
+    assert!(st.message.contains("sorted A2:D5 by C descending, header row 1 kept"), "{}", st.message);
+    feed(&mut st, "\x1a");
+    assert_eq!(col_a(&st), ["widget", "gadget", "gizmo", "doohickey"], "one Ctrl+Z undoes the sort");
+    feed(&mut st, "\x19");
+    assert_eq!(col_a(&st), ["doohickey", "gadget", "widget", "gizmo"]);
+    feed(&mut st, "s");
+    assert_eq!(col_a(&st), ["gizmo", "widget", "gadget", "doohickey"]);
+    feed(&mut st, ":sort B desc, A asc\r");
+    assert_eq!(col_a(&st), ["gizmo", "widget", "gadget", "doohickey"]);
+    // a selected range sorts just that range, here by the active column (A, text)
+    let a2 = at(&st, 2, 1);
+    let d4 = at(&st, 4, 4);
+    feed(&mut st, &(sgr(0, a2, true) + &sgr(32, d4, true) + &sgr(0, d4, false)));
+    feed(&mut st, "s");
+    assert_eq!(col_a(&st), ["gadget", "gizmo", "widget", "doohickey"], "{}", st.message);
+    esc(&mut st);
+    // a running total refers to another row: refused, nothing moves
+    st.engine.set(2, 5, "=D2").unwrap();
+    st.engine.set(3, 5, "=E2+D3").unwrap();
+    feed(&mut st, ":goto B2\r");
+    feed(&mut st, "S");
+    assert!(st.message_is_error && st.message.contains("E3") && st.message.contains("refers to row 2"), "{}", st.message);
+    assert_eq!(col_a(&st), ["gadget", "gizmo", "widget", "doohickey"]);
+    st.engine.set(2, 5, "").unwrap();
+    st.engine.set(3, 5, "").unwrap();
+
+    // AutoFilter: f on the table, ▾ on the header row, :filter hides rows (view only)
+    feed(&mut st, ":goto A1\r");
+    feed(&mut st, "f");
+    assert!(st.filter.is_some(), "{}", st.message);
+    assert!(screen(&mut st).text().contains('▾'));
+    feed(&mut st, ":filter C > 10\r");
+    let text = screen(&mut st).text();
+    assert!(text.contains("Filter: C > 10 (3 of 4 rows)"), "{text}");
+    assert!(!text.contains("gizmo") && text.contains("doohickey"), "{text}");
+    assert!(!st.view_rows.contains(&3), "gizmo (row 3, price 3) is hidden: {:?}", st.view_rows);
+    assert_eq!(st.engine.display(3, 1), "gizmo", "filtering never changes data");
+    feed(&mut st, ":goto A2\r");
+    feed(&mut st, "j");
+    assert_eq!(st.row, 4, "navigation skips the hidden row");
+    feed(&mut st, "k");
+    assert_eq!(st.row, 2);
+    feed(&mut st, ":filter A contains ga\r");
+    let text = screen(&mut st).text();
+    assert!(text.contains("Filter: C > 10 and A contains ga (1 of 4 rows)"), "{text}");
+    // the ▾ of column C opens a prefilled prompt
+    let (x, y) = at(&st, 1, 3);
+    let wc = st.visible_cols.iter().find(|v| v.0 == 3).unwrap().2;
+    click(&mut st, 0, (x + wc - 1, y));
+    assert!(st.mode == Mode::Command);
+    assert_eq!(st.buf.iter().collect::<String>(), "filter C ");
+    esc(&mut st);
+    feed(&mut st, ":filter off\r");
+    assert!(st.filter.is_none() && st.view_rows.starts_with(&[1, 2, 3, 4, 5]));
+    feed(&mut st, ":filter Z > 1\r");
+    assert!(st.message_is_error && st.message.contains("outside"), "{}", st.message);
+    assert!(st.filter.is_none(), "a refused condition leaves no filter behind");
+
+    // help mentions the new keys
+    feed(&mut st, "?");
+    let text = screen(&mut st).text();
+    assert!(text.contains("Ctrl or Alt+click") && text.contains("PgDn more"), "{text}");
+    feed(&mut st, "\x1b[6~\x1b[6~");
+    assert!(st.help, "PgDn pages the help");
+    let text = screen(&mut st).text();
+    assert!(text.contains(":filter C > 100") && text.contains(":q  :q!  Ctrl+Q"), "{text}");
+    feed(&mut st, "q");
+    assert!(!st.help);
     st.engine
 }

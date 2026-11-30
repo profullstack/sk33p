@@ -1,5 +1,6 @@
 //! Non-interactive subcommands. Each prints to stdout and exits non-zero on error.
 use crate::engine::{cell_name, parse_range, parse_ref, Engine, Kind};
+use crate::table;
 use std::path::Path;
 
 pub const USAGE: &str = "\
@@ -11,8 +12,13 @@ USAGE
   sk33p get FILE REF [-s SHEET]        print a cell's value (add --formula for its input)
   sk33p set FILE REF VALUE... [-s SHEET] [-o OUT]
                                        write cells (REF VALUE pairs) and save (to OUT or FILE; created if missing)
-  sk33p cat FILE [RANGE] [-s SHEET] [--csv|--tsv]
-                                       print a sheet or range as a grid, CSV or TSV
+  sk33p cat FILE [RANGE] [-s SHEET] [--csv|--tsv] [--where \"C>100\"]...
+                                       print a sheet or range as a grid, CSV or TSV; --where keeps
+                                       matching rows (ops = != > >= < <= contains; repeat to AND)
+                                       and the header row (detected, or --header / --no-header)
+  sk33p sort FILE [RANGE] [--by C|--by \"B desc, C asc\"] [--desc] [--header|--no-header] [-s SHEET] [-o OUT]
+                                       sort the rows of RANGE (default: the used range) and save;
+                                       numbers numerically, text case-insensitively, blanks last
   sk33p sheets FILE                    list sheet names
   sk33p convert IN OUT [-s SHEET]      convert between .xlsx .sker .csv .tsv
   sk33p demo [OUT]                     write a sample workbook (default sk33p-demo.xlsx)
@@ -24,6 +30,11 @@ USAGE
 
 TUI KEYS
   arrows/hjkl move   Enter/F2 edit   type or = to start   Del clear   Ctrl+Z/Ctrl+Y undo/redo
+  mouse: click a cell, drag a range, Ctrl/Alt+click adds a range, click A B C / 1 2 3 for whole
+         columns/rows, wheel scrolls (Shift+wheel sideways), double-click edits
+         (macOS terminals keep Cmd for themselves: use Ctrl or Alt+click to add ranges)
+  Shift+arrows extend   Ctrl+A select all   Ctrl+C/Ctrl+V copy/paste (TSV, OSC 52 clipboard)
+  s/S sort asc/desc by the cursor column (:sort B desc, C)   f AutoFilter (:filter C > 100, :filter off)
   Ctrl+S save   : command (:w :q :e FILE :goto B12 :sheet NAME :addsheet :delsheet :ir :dr :ic :dc)
   [ ] prev/next sheet   < > column width   g goto   ? help   Ctrl+Q quit
   Ctrl+K or [Ask] or a cell typed as ?QUESTION: ask c0mpute for a formula; Enter accepts, Esc drops
@@ -33,16 +44,20 @@ struct Args {
     pos: Vec<String>,
     sheet: Option<String>,
     out: Option<String>,
+    by: Option<String>,
+    wheres: Vec<String>,
     flags: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { pos: vec![], sheet: None, out: None, flags: vec![] };
+    let mut a = Args { pos: vec![], sheet: None, out: None, by: None, wheres: vec![], flags: vec![] };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         match x.as_str() {
             "-s" | "--sheet" => a.sheet = Some(it.next().ok_or("--sheet needs a name")?.clone()),
             "-o" | "--out" => a.out = Some(it.next().ok_or("--out needs a path")?.clone()),
+            "--by" => a.by = Some(it.next().ok_or("--by needs a column, e.g. --by C")?.clone()),
+            "--where" | "-w" => a.wheres.push(it.next().ok_or("--where needs a condition, e.g. --where \"C>100\"")?.clone()),
             f if f.starts_with("--") => a.flags.push(f.to_string()),
             _ => a.pos.push(x.clone()),
         }
@@ -120,6 +135,41 @@ pub fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
                 Some(r) => parse_range(r).ok_or(format!("bad range {r:?}"))?,
                 None => ((1, 1), (e.last_row().max(1), e.last_col().max(1))),
             };
+            if a.wheres.is_empty() {
+                print!("{}", render(&e, (r0, c0), (r1, c1), &a.flags));
+            } else {
+                let conds = a.wheres.iter().map(|w| table::parse_cond(w)).collect::<Result<Vec<_>, _>>()?;
+                let rows = table::filter_range(&e, (r0, c0, r1, c1), &conds, header_flag(&a.flags));
+                print!("{}", render_rows(&e, &rows, c0, c1, &a.flags));
+            }
+            Ok(())
+        }
+        "sort" => {
+            let file = a.pos.first().ok_or("usage: sk33p sort FILE [RANGE] [--by C] [--desc] [-o OUT]")?;
+            let mut e = open(file, &a.sheet)?;
+            let ((r0, c0), (r1, c1)) = match a.pos.get(1) {
+                Some(r) => parse_range(r).ok_or(format!("bad range {r:?}"))?,
+                None => ((1, 1), (e.last_row().max(1), e.last_col().max(1))),
+            };
+            let desc = a.flags.iter().any(|f| f == "--desc");
+            let by = a.by.clone().unwrap_or_default();
+            let spec = if desc && !by.contains(',') && !by.to_ascii_lowercase().split_whitespace().any(|w| w.starts_with("asc") || w.starts_with("desc")) {
+                format!("{by} desc")
+            } else {
+                by
+            };
+            let (keys, _) = table::parse_sort_spec(&spec, c0)?;
+            let done = table::sort_range(&mut e, (r0, c0, r1, c1), &keys, header_flag(&a.flags))?;
+            let out = a.out.clone().unwrap_or_else(|| file.clone());
+            e.save(Path::new(&out))?;
+            let by: Vec<String> = keys.iter().map(|k| format!("{} {}", crate::engine::col_name(k.col), if k.desc { "desc" } else { "asc" })).collect();
+            eprintln!(
+                "sorted {}:{} by {}{}; wrote {out}",
+                cell_name(done.rect.0, c0),
+                cell_name(r1, c1),
+                by.join(", "),
+                if done.header { format!(" (header row {r0} kept)") } else { String::new() }
+            );
             print!("{}", render(&e, (r0, c0), (r1, c1), &a.flags));
             Ok(())
         }
@@ -142,8 +192,24 @@ pub fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
     }
 }
 
+fn header_flag(flags: &[String]) -> Option<bool> {
+    if flags.iter().any(|f| f == "--header") {
+        Some(true)
+    } else if flags.iter().any(|f| f == "--no-header") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// A plain-text grid, or CSV/TSV with --csv / --tsv.
 pub fn render(e: &Engine, (r0, c0): (usize, usize), (r1, c1): (usize, usize), flags: &[String]) -> String {
+    let rows: Vec<usize> = (r0..=r1).collect();
+    render_rows(e, &rows, c0, c1, flags)
+}
+
+/// `render` for a chosen set of rows (a filtered range keeps its row numbers).
+pub fn render_rows(e: &Engine, rows: &[usize], c0: usize, c1: usize, flags: &[String]) -> String {
     let sep = if flags.iter().any(|f| f == "--csv") {
         Some(',')
     } else if flags.iter().any(|f| f == "--tsv") {
@@ -153,7 +219,7 @@ pub fn render(e: &Engine, (r0, c0): (usize, usize), (r1, c1): (usize, usize), fl
     };
     let mut out = String::new();
     if let Some(sep) = sep {
-        for r in r0..=r1 {
+        for &r in rows {
             let cells: Vec<String> = (c0..=c1)
                 .map(|c| {
                     let v = e.display(r, c);
@@ -166,21 +232,21 @@ pub fn render(e: &Engine, (r0, c0): (usize, usize), (r1, c1): (usize, usize), fl
         return out;
     }
     let grid: Vec<Vec<(String, Kind)>> =
-        (r0..=r1).map(|r| (c0..=c1).map(|c| (e.display(r, c), e.kind(r, c))).collect()).collect();
+        rows.iter().map(|&r| (c0..=c1).map(|c| (e.display(r, c), e.kind(r, c))).collect()).collect();
     let widths: Vec<usize> = (0..=(c1 - c0))
         .map(|i| {
             let head = crate::engine::col_name(c0 + i).len();
             grid.iter().map(|row| row[i].0.chars().count()).max().unwrap_or(0).max(head).min(40)
         })
         .collect();
-    let rw = r1.to_string().len();
+    let rw = rows.iter().max().copied().unwrap_or(1).to_string().len();
     out.push_str(&" ".repeat(rw));
     for (i, w) in widths.iter().enumerate() {
         out.push_str(&format!(" | {:^w$}", crate::engine::col_name(c0 + i), w = w));
     }
     out.push('\n');
     for (ri, row) in grid.iter().enumerate() {
-        out.push_str(&format!("{:>rw$}", r0 + ri, rw = rw));
+        out.push_str(&format!("{:>rw$}", rows[ri], rw = rw));
         for (i, (v, k)) in row.iter().enumerate() {
             let v: String = v.chars().take(widths[i]).collect();
             if matches!(k, Kind::Number) {
