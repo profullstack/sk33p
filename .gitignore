@@ -1,1 +1,5 @@
 target/
+cloud/node_modules/
+cloud/app.env
+cloud/*.db
+cloud/*.db-*

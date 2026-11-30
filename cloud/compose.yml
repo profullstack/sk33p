@@ -1,0 +1,22 @@
+# docker compose -f cloud/compose.yml --env-file cloud/app.env up -d --build
+services:
+  web:
+    build: .
+    image: sk33p-cloud:latest
+    restart: unless-stopped
+    env_file: app.env
+    environment:
+      ORIGIN: https://sk33p.pwa.pit.world
+    ports:
+      - "127.0.0.1:8811:8811"
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 3g
+    pids_limit: 256
+volumes:
+  data:
