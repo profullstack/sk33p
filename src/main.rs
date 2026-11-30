@@ -1,3 +1,4 @@
+mod arrays;
 mod ask;
 mod cli;
 mod demo;

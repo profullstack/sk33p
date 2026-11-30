@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { signWebhook } from '@profullstack/coinpay-onboard'
-import { createApp, configFromEnv, type Config } from '../src/app.ts'
+import { createApp, configFromEnv, callTool, DEFAULT_LIMITS, type Config } from '../src/app.ts'
+import { EXAMPLES } from '../src/page.ts'
 import { Store } from '../src/store.ts'
 import { contextCells, parseAnswer, type AiFn, type AiRequest } from '../src/ask.ts'
 
@@ -148,6 +149,17 @@ describe('MCP', () => {
     expect(up.result.isError).toBe(true)
     const note = await json('/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' })
     expect(note.status).toBe(202)
+  })
+})
+
+describe('showcase', () => {
+  test('every homepage example evaluates without an error', async () => {
+    const cfg = configFromEnv({ SK33P_BIN: BIN, SANDBOX: process.env.SANDBOX ?? '1' })
+    const formulas = EXAMPLES.flatMap((g) => g.items.map(([f]) => f))
+    expect(formulas.length).toBeGreaterThan(40)
+    const out: any = await callTool('eval', { formulas }, cfg, DEFAULT_LIMITS.pro)
+    const bad = out.results.filter((r: any) => !r.value || String(r.value).startsWith('#'))
+    expect(bad).toEqual([])
   })
 })
 
