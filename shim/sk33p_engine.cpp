@@ -12,6 +12,11 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <cstdio>
+#include <cmath>
+#include <iostream>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <SkApi.hpp>
 #include <SkApplication.hpp>
@@ -83,6 +88,51 @@ bool fresh_book(const std::string &uri, bool with_sheet) {
     return true;
 }
 
+// SkExcel's importer prints diagnostics to stdout, which would land in the
+// TUI or the MCP JSON stream. Point fd 1 at /dev/null for the duration.
+struct QuietStdout {
+    int saved = -1;
+    std::streambuf *old = nullptr;
+    std::ostringstream sink;
+    QuietStdout() {
+        std::cout.flush();
+        std::fflush(stdout);
+        old = std::cout.rdbuf(sink.rdbuf());
+        int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            saved = ::dup(1);
+            ::dup2(devnull, 1);
+            ::close(devnull);
+        }
+    }
+    ~QuietStdout() {
+        std::cout.rdbuf(old);
+        std::fflush(stdout);
+        if (saved >= 0) {
+            ::dup2(saved, 1);
+            ::close(saved);
+        }
+    }
+};
+
+std::string number_text(double d) {
+    if (!std::isfinite(d)) return "#NUM!";
+    if (d == std::floor(d) && std::fabs(d) < 1e15) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%.0f", d);
+        return std::string(b) == "-0" ? "0" : b;
+    }
+    char b[40];
+    std::snprintf(b, sizeof b, "%.15g", d);
+    // trim float noise such as 0.30000000000000004 -> 0.3
+    for (int p = 1; p <= 15; ++p) {
+        char t[40];
+        std::snprintf(t, sizeof t, "%.*g", p, d);
+        if (std::strtod(t, nullptr) == d || std::fabs(std::strtod(t, nullptr) - d) <= std::fabs(d) * 1e-15) return t;
+    }
+    return b;
+}
+
 void activate_first_sheet() {
     auto names = g_api->GetVectorOfSheet();
     if (!names.empty()) g_api->ActiveSheet(names.front());
@@ -132,7 +182,12 @@ int sk_load(const char *path) {
             SkExcel::tExcel2SpreadSheet importer;
             importer.SetWriteSkerOnImport(false);
             importer.SetRecalculateAtImport(false);
-            if (!importer.ImportXlsxToApi(p, *g_api)) {
+            bool ok;
+            {
+                QuietStdout quiet;
+                ok = importer.ImportXlsxToApi(p, *g_api);
+            }
+            if (!ok) {
                 g_error = "could not import " + p;
                 return false;
             }
@@ -172,7 +227,12 @@ int sk_save(const char *path) {
         std::string p = path ? path : "";
         std::string ext = lower_ext(p);
         if (ext == "xlsx") {
-            if (!SkExcel::ExportApiToXlsx(*g_api, p)) { g_error = "xlsx export failed"; return false; }
+            bool ok;
+            {
+                QuietStdout quiet;
+                ok = SkExcel::ExportApiToXlsx(*g_api, p);
+            }
+            if (!ok) { g_error = "xlsx export failed"; return false; }
             return true;
         }
         if (g_api->ActiveWorkBook() == nullptr) { g_error = "no workbook"; return false; }
@@ -274,15 +334,31 @@ char *sk_display(int row, int col) {
     std::string out;
     guard([&] {
         if (g_api->ActiveSheet() == nullptr) return true;
-        tVariant v = g_api->CellValue(row, col);
-        if (v.IsNull() || v.IsExcelNull()) return true;
-        if (v.IsBool()) { out = v.Str(); std::transform(out.begin(), out.end(), out.begin(), ::toupper); if (out == "1") out = "TRUE"; if (out == "0") out = "FALSE"; return true; }
-        if ((v.IsNumeric() || v.IsDate()) && !v.IsError()) {
-            out = g_api->FormatValueWithCellFormat(ref_of(row, col), v.Double());
-            if (out.empty()) out = v.Str();
+        std::string ref = ref_of(row, col);
+        tVariant v = g_api->CellCalculableScalarValue(ref);
+        // Same order as sk_kind: a formula result can report IsNull and IsNumeric at once.
+        if (v.IsError()) { out = v.Str(); if (out.empty()) out = v.String(); return true; }
+        if (v.IsBool()) {
+            out = v.Str();
+            std::transform(out.begin(), out.end(), out.begin(), ::toupper);
+            if (out == "1") out = "TRUE";
+            if (out == "0") out = "FALSE";
             return true;
         }
+        if (v.IsInt() || v.IsDouble()) {
+            // Double() throws on an int variant: read whichever the cell holds.
+            double d = v.IsInt() ? (double)v.Int() : v.Double();
+            if (!g_api->CellFormat(ref).empty()) out = g_api->FormatValueWithCellFormat(ref, d);
+            if (out.find_first_not_of(' ') == std::string::npos) out = number_text(d);
+            return true;
+        }
+        if (v.IsDate() || v.IsNumeric()) {
+            out = v.Str();
+            return true;
+        }
+        if (v.IsNull() || v.IsExcelNull()) return true;
         out = v.Str();
+        if (out.empty()) out = v.String();
         return true;
     });
     return dup(out);
@@ -294,6 +370,11 @@ char *sk_input(int row, int col) {
         if (g_api->ActiveSheet() == nullptr) return true;
         std::string ref = ref_of(row, col);
         if (g_api->Cell(ref) == nullptr) return true;
+        std::string f = g_api->Formula(ref, nullptr, true);
+        if (!f.empty()) {
+            out = f[0] == '=' ? f : "=" + f;
+            return true;
+        }
         out = g_api->CellInputString(ref);
         if (out.rfind("Error ", 0) == 0) out.clear();
         return true;
