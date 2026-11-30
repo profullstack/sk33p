@@ -36,6 +36,18 @@ TUI keys: arrows or hjkl move, type or `=` to enter, Enter/F2 edit, Tab commit
 right, Del clear, Ctrl+Z / Ctrl+Y undo and redo, `[` `]` switch sheet, `<` `>`
 column width, `g` go to, `:w file.xlsx` save as, `:q` quit, `?` all keys.
 
+## Hosted API and MCP
+
+The same engine over HTTPS and remote MCP at **https://sk33p.pwa.pit.world**: evaluate
+formulas, read ranges, write cells and convert workbooks with nothing installed.
+Free tier (a key by email, 100 calls a day); Pro is $9 per 30 days via CoinPay.
+Docs: https://sk33p.pwa.pit.world/docs. Source in `cloud/`.
+
+```sh
+curl -s https://sk33p.pwa.pit.world/api/v1/eval -H 'content-type: application/json' \
+  -d '{"formulas":["=PMT(5%/12,360,-300000)"]}'
+```
+
 ## Engine notes
 
 - The formula parser has no `^` operator: write `POWER(A1,2)`.
