@@ -68,6 +68,30 @@ fn tools() -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "input": {"type": "string"}, "output": {"type": "string"}, "sheet": {"type": "string"}
             }, "required": ["input", "output"]}
+        },
+        {
+            "name": "backup",
+            "description": "Back up a workbook to the user's free c0mpute storage, encrypted on this machine first (sk33p and c0mpute only ever hold ciphertext). Needs `sk33p login` once, and a keyfile (argument or $SK33P_BACKUP_KEYFILE) or $SK33P_PASSPHRASE.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "name": {"type": "string", "description": "backup name (default: the file name); an existing backup of that name is replaced"},
+                "keyfile": {"type": "string", "description": "path of the backup keyfile (created with 32 random bytes when missing)"}
+            }, "required": ["path"]}
+        },
+        {
+            "name": "list_backups",
+            "description": "List the user's encrypted c0mpute backups (name, size in bytes, unix time) from the encrypted index.",
+            "inputSchema": {"type": "object", "properties": {"keyfile": {"type": "string"}}}
+        },
+        {
+            "name": "restore",
+            "description": "Fetch a backup from c0mpute, decrypt it on this machine and write it to `out`.",
+            "inputSchema": {"type": "object", "properties": {
+                "name": {"type": "string"},
+                "out": {"type": "string", "description": "where to write the workbook"},
+                "overwrite": {"type": "boolean"},
+                "keyfile": {"type": "string"}
+            }, "required": ["name", "out"]}
         }
     ])
 }
@@ -202,6 +226,29 @@ fn call(name: &str, a: &Value) -> Result<Value, String> {
             let mut e = open(input, s(a, "sheet"), false)?;
             e.save(Path::new(output))?;
             Ok(json!({"written": output}))
+        }
+        "backup" | "list_backups" | "restore" => {
+            let secret = crate::backup::secret_from_env(s(a, "keyfile"), name == "backup")?.ok_or(
+                "no backup key: pass keyfile, or set $SK33P_BACKUP_KEYFILE or $SK33P_PASSPHRASE for the MCP server (there is no terminal to ask in)",
+            )?;
+            let session = crate::backup::Session::open(&crate::c0mpute::Ctx::from_env()?)?;
+            match name {
+                "backup" => {
+                    let path = s(a, "path").ok_or("path is required")?;
+                    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+                    let default = crate::backup::default_out(path).to_string_lossy().into_owned();
+                    let e = session.backup(&secret, s(a, "name").unwrap_or(&default), &bytes, false, &|| Ok(()))?;
+                    Ok(json!({"backed_up": e.public()}))
+                }
+                "list_backups" => Ok(json!(session.list(&secret)?.iter().map(|e| e.public()).collect::<Vec<_>>())),
+                _ => {
+                    let n = s(a, "name").ok_or("name is required")?;
+                    let out = s(a, "out").ok_or("out is required")?;
+                    let (e, bytes) = session.restore(&secret, n)?;
+                    crate::backup::write_out(Path::new(out), &bytes, a.get("overwrite").and_then(Value::as_bool).unwrap_or(false))?;
+                    Ok(json!({"restored": e.public(), "written": out}))
+                }
+            }
         }
         _ => Err(format!("unknown tool {name}")),
     }

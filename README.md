@@ -103,6 +103,54 @@ explanation and preview (with FILE it sends the same context).
 Each ask is one call against your API plan. Get a free key at
 https://sk33p.pwa.pit.world/key and save it: `mkdir -p ~/.config/sk33p && echo sk33p_... > ~/.config/sk33p/key`.
 
+## Back up to c0mpute (free)
+
+End-to-end encrypted workbook backups on the [c0mpute](https://c0mpute.com) network,
+free with a c0mpute account. Encryption happens in `sk33p` on your machine; neither
+sk33p nor c0mpute can read the backups or see their names.
+
+```sh
+sk33p login                      # Sign in with c0mpute: browser, OAuth 2.1 + PKCE, scope storage:write
+sk33p login --token c0k_...      # or store a c0mpute API key (no browser on this machine)
+sk33p backup budget.xlsx         # asks for a backup passphrase (twice, the first time)
+sk33p backup q3.xlsx --name "Q3 forecast"
+sk33p backups                    # NAME  SIZE  BACKED UP (UTC), from the encrypted index
+sk33p restore "Q3 forecast" -o q3.xlsx
+sk33p backup --rm budget.xlsx
+sk33p logout                     # revokes the OAuth token and forgets it
+```
+
+- **Key**: a passphrase typed at the prompt, `--keyfile PATH` (created with 32 random
+  bytes when missing), `$SK33P_BACKUP_KEYFILE` or `$SK33P_PASSPHRASE`. It never leaves
+  the machine. There is no recovery: lose it and the backups are gone.
+- **Quantum-safe**: 256-bit symmetric encryption (XChaCha20-Poly1305) with an Argon2id
+  key. The passphrase goes through Argon2id (64 MiB, 3 passes, random salt) to a 256-bit
+  key that wraps a fresh random 256-bit key per file. No public-key step, so a quantum
+  computer only gets Grover's square-root speedup (about 128-bit strength left). Blob
+  header: magic `SK33PE2E`, format version, algorithm ids, KDF parameters, salt, nonces,
+  wrapped key; all authenticated. Unknown versions or algorithm ids are refused, so the
+  format can be upgraded later.
+- **On the network**: each encrypted file is packaged in c0mpute's private-storage
+  format (`c0mpute-private-v1`) and held in 3 copies by c0mpute nodes. That envelope
+  wraps its key to your c0mpute storage identity with X25519 and authenticates the upload
+  with ed25519; neither protects readable data, since what they wrap is already sk33p
+  ciphertext. Names, sizes and dates live in an encrypted index object whose address is
+  derived from your key and account, so another machine with the same login and key
+  finds everything. c0mpute sees ciphertext, padded sizes and upload times.
+- **Limits**: 100 MB per backup (sk33p). c0mpute's free app-upload limits per account:
+  4 GiB per upload, 20 GiB a day, 200 GiB in all, 60 uploads an hour.
+- **Once per c0mpute account**: link a storage identity with the c0mpute CLI,
+  `c0mpute storage key init` then `c0mpute storage key link`.
+- **MCP**: `sk33p mcp` adds `backup`, `list_backups` and `restore` (key from the
+  `keyfile` argument, `$SK33P_BACKUP_KEYFILE` or `$SK33P_PASSPHRASE`).
+
+| Variable | Default | |
+|---|---|---|
+| `SK33P_C0MPUTE_URL` | `https://c0mpute.com` | sign-in and storage API |
+| `SK33P_C0MPUTE_GATEWAY` | `https://gateway.c0mpute.com` | where backups are read from |
+| `SK33P_C0MPUTE_TOKEN` | `~/.config/sk33p/c0mpute.json` (0600) | the c0mpute token |
+| `SK33P_CONFIG_DIR` | `~/.config/sk33p` | |
+
 ## Hosted API and MCP
 
 The same engine over HTTPS and remote MCP at **https://sk33p.pwa.pit.world**: evaluate
