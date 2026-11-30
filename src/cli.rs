@@ -15,6 +15,7 @@ USAGE
                                        print a sheet or range as a grid, CSV or TSV
   sk33p sheets FILE                    list sheet names
   sk33p convert IN OUT [-s SHEET]      convert between .xlsx .sker .csv .tsv
+  sk33p demo [OUT]                     write a sample workbook (default sk33p-demo.xlsx)
   sk33p mcp                            run a Model Context Protocol server on stdio
   sk33p --version | --help
 

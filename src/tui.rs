@@ -780,21 +780,28 @@ fn command(st: &mut State, line: &str) {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn render_for_test(engine: Engine, width: usize, height: usize) -> (String, Engine) {
+/// Render one frame headlessly with the cursor at (row, col).
+pub(crate) fn render_headless(
+    engine: Engine,
+    path: Option<PathBuf>,
+    width: usize,
+    height: usize,
+    row: usize,
+    col: usize,
+) -> (hqtui::testing::RenderedScreen, Engine) {
     let mut st = State {
         engine,
-        path: Some("demo.xlsx".into()),
+        path,
         dirty: false,
-        row: 1,
-        col: 1,
+        row,
+        col,
         top: 1,
         left: 1,
         widths: HashMap::new(),
         mode: Mode::Normal,
         buf: vec![],
         caret: 0,
-        message: String::new(),
+        message: "? for help".into(),
         message_is_error: false,
         help: false,
         clipboard: None,
@@ -805,9 +812,56 @@ pub(crate) fn render_for_test(engine: Engine, width: usize, height: usize) -> (S
         row_header_w: 5,
         visible_cols: vec![],
     };
-    st.row = 3;
+    for c in 1..=st.engine.last_col() {
+        let w = (1..=st.engine.last_row()).map(|r| string_width(&st.engine.display(r, c))).max().unwrap_or(0);
+        st.widths.insert((st.engine.active_sheet(), c), (w + 1).clamp(6, 28));
+    }
     layout(&mut st, width, height);
     let snap = snapshot(&st);
     let screen = hqtui::testing::render_to_screen(width, height, "dark", move |ui| view(ui, snap));
-    (screen.text(), st.engine)
+    (screen, st.engine)
+}
+
+/// `sk33p snapshot [FILE] [--width W] [--height H] [--at REF] [--json]`: one frame, no terminal.
+pub fn snapshot_cmd(args: &[String]) -> Result<(), String> {
+    let (mut width, mut height, mut at, mut json, mut file) = (100usize, 24usize, "A1".to_string(), false, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--width" => width = it.next().and_then(|v| v.parse().ok()).ok_or("--width N")?,
+            "--height" => height = it.next().and_then(|v| v.parse().ok()).ok_or("--height N")?,
+            "--at" => at = it.next().ok_or("--at REF")?.clone(),
+            "--json" => json = true,
+            f => file = Some(PathBuf::from(f)),
+        }
+    }
+    let mut engine = Engine::new()?;
+    match &file {
+        Some(f) => engine.load(f)?,
+        None => crate::demo::fill(&mut engine)?,
+    }
+    let (row, col) = parse_ref(&at).ok_or(format!("bad cell reference {at}"))?;
+    let shown = file.clone().or(Some(PathBuf::from("budget.xlsx")));
+    let (screen, _engine) = render_headless(engine, shown, width, height, row, col);
+    if json {
+        let mut rows = vec![];
+        for y in 0..height {
+            let mut cells = vec![];
+            for x in 0..width {
+                let c = screen.cell(x, y);
+                cells.push(serde_json::json!([c.char, c.fg.raw(), c.bg.raw(), c.attrs.bits()]));
+            }
+            rows.push(serde_json::Value::Array(cells));
+        }
+        println!("{}", serde_json::json!({"width": width, "height": height, "rows": rows}));
+    } else {
+        print!("{}", screen.ansi());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn render_for_test(engine: Engine, width: usize, height: usize) -> (String, Engine) {
+    let (screen, engine) = render_headless(engine, Some("demo.xlsx".into()), width, height, 3, 1);
+    (screen.text(), engine)
 }

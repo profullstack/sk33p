@@ -1,4 +1,5 @@
 mod cli;
+mod demo;
 mod engine;
 mod mcp;
 mod tui;
@@ -15,6 +16,15 @@ fn main() {
             Ok(())
         }
         Some("mcp") => mcp::serve(),
+        Some("snapshot") => tui::snapshot_cmd(&args[1..]),
+        Some("demo") => (|| {
+            let out = args.get(1).cloned().unwrap_or_else(|| "sk33p-demo.xlsx".into());
+            let mut e = engine::Engine::new()?;
+            demo::fill(&mut e)?;
+            e.save(std::path::Path::new(&out))?;
+            println!("wrote {out}: open it with `sk33p {out}`");
+            Ok(())
+        })(),
         Some(cmd @ ("eval" | "get" | "set" | "cat" | "sheets" | "convert")) => cli::run(cmd, &args[1..]),
         Some(path) if !path.starts_with('-') => tui::run(Some(path.into())),
         Some(other) => Err(format!("unknown option {other:?}\n\n{}", cli::USAGE)),
@@ -80,6 +90,18 @@ mod tests {
             assert!(screen.contains("sk33p"), "{screen}");
             assert!(screen.contains("=SUM(A1:A2)*2"), "{screen}");
             assert!(screen.contains("42"), "{screen}");
+            println!("{screen}");
+        }
+        {
+            let mut e = Engine::new().unwrap();
+            crate::demo::fill(&mut e).unwrap();
+            assert_eq!(e.display(5, 7), "1703.37", "PMT");
+            assert_eq!(e.display(8, 7), "USB-C dock", "INDEX/MATCH");
+            assert_eq!(e.display(9, 7), "Desk lamp, Keyboard, Monitor arm, Standing desk, USB-C dock", "SORT+TEXTJOIN");
+            assert_eq!(e.display(10, 7), "3", "COUNTIF");
+            let (screen, _e) = crate::tui::render_headless(e, None, 110, 16, 10, 4);
+            let screen = screen.text();
+            assert!(screen.contains("=D8+D9"), "{screen}");
             println!("{screen}");
         }
         // MCP tools (each opens its own engine).
