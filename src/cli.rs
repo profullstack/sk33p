@@ -16,6 +16,9 @@ USAGE
   sk33p sheets FILE                    list sheet names
   sk33p convert IN OUT [-s SHEET]      convert between .xlsx .sker .csv .tsv
   sk33p demo [OUT]                     write a sample workbook (default sk33p-demo.xlsx)
+  sk33p ask \"QUESTION\" [FILE] [--cell C4] [--sheet S]
+                                       ask c0mpute for a formula (via $SK33P_API, key from
+                                       $SK33P_KEY or ~/.config/sk33p/key; anonymous quota without)
   sk33p mcp                            run a Model Context Protocol server on stdio
   sk33p --version | --help
 
@@ -23,6 +26,7 @@ TUI KEYS
   arrows/hjkl move   Enter/F2 edit   type or = to start   Del clear   Ctrl+Z/Ctrl+Y undo/redo
   Ctrl+S save   : command (:w :q :e FILE :goto B12 :sheet NAME :addsheet :delsheet :ir :dr :ic :dc)
   [ ] prev/next sheet   < > column width   g goto   ? help   Ctrl+Q quit
+  Ctrl+K or [Ask] or a cell typed as ?QUESTION: ask c0mpute for a formula; Enter accepts, Esc drops
 ";
 
 struct Args {

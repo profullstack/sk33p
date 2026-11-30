@@ -128,7 +128,8 @@ note.textContent=(r.headers.get('x-sk33p-remaining')??'?')+' tries left today.'}
 <div class="card"><h3>CLI</h3><p><code>sk33p eval</code>, <code>get</code>, <code>set</code>, <code>cat --csv</code>, <code>convert</code>. Pipe workbooks through shell scripts and CI.</p></div>
 <div class="card"><h3>API</h3><p>Evaluate formulas, read ranges, write cells and convert files over HTTPS. Send a workbook, get JSON or the saved file back.</p></div>
 <div class="card"><h3>MCP</h3><p><code>sk33p mcp</code> locally on stdio, or the hosted server at <code>${esc(cfg.origin)}/mcp</code> for Claude, Cursor and any MCP client.</p></div>
-</div></section>
+</div>
+<p><b>Ask</b>: press <code>Ctrl+K</code> or <b>[Ask]</b> on the edit line (or type <code>?sum of B2:B9 plus 8% tax</code>) and the c0mpute network writes the formula, checked by the engine before you press Enter. Also <code>sk33p ask</code>, <code>POST /api/v1/ask</code> and the MCP <code>ask</code> tool.</p></section>
 
 <section><h2>API in one line</h2><p class="sub">No key needed to try. Add <code>Authorization: Bearer sk33p_...</code> for your plan's limits.</p>
 <pre class="code">${esc(curl)}</pre>
@@ -139,7 +140,7 @@ note.textContent=(r.headers.get('x-sk33p-remaining')??'?')+' tries left today.'}
 <section id="pricing"><h2>Pricing</h2><p class="sub">The terminal app is free forever. The hosted API and MCP have a free tier; Pro is for real workloads.</p>
 <div class="grid">
 <div class="card price"><h3>Terminal</h3><div class="amt">$0 <small>forever, MIT</small></div><ul><li>TUI, CLI and local MCP</li><li>Runs on your machine, no limits</li><li>Linux x86_64 / arm64, macOS arm64</li></ul><a class="btn ghost" href="${REPO}">Install</a></div>
-<div class="card price"><h3>Free API</h3><div class="amt">$0 <small>with an email</small></div><ul><li>${L.free.calls} API + MCP calls a day</li><li>Files up to ${Math.round(L.free.maxBytes / 1048576)} MB</li><li>All tools: eval, read, write, sheets, convert</li></ul><a class="btn ghost" href="/key">Get a free key</a></div>
+<div class="card price"><h3>Free API</h3><div class="amt">$0 <small>with an email</small></div><ul><li>${L.free.calls} API + MCP calls a day</li><li>Files up to ${Math.round(L.free.maxBytes / 1048576)} MB</li><li>All tools: eval, read, write, sheets, convert, ask</li></ul><a class="btn ghost" href="/key">Get a free key</a></div>
 <div class="card price hot"><h3>Pro</h3><div class="amt">$${cfg.proUsd} <small>per ${cfg.proDays} days</small></div><ul><li>${L.pro.calls.toLocaleString('en-US')} calls a day</li><li>Files up to ${Math.round(L.pro.maxBytes / 1048576)} MB</li><li>Pay with any coin or PayPal via CoinPay</li><li>No subscription: buy more days when you want</li></ul><a class="btn" href="/upgrade">Go Pro</a></div>
 </div></section>
 
@@ -226,6 +227,28 @@ Up to 200 formulas. The engine has no ^ operator: use POWER().
 \`{"file": {...}, "to": "csv"}\` -> \`{"file": {...}}\`.
 Raw form: \`curl --data-binary @budget.xlsx '${o}/api/v1/convert?name=budget.xlsx&to=csv' -o budget.csv\` returns the file itself.
 
+### POST /api/v1/ask
+\`{"question": "sum of B2:B9 plus 8% tax", "context": "...", "sheet": "Sheet1", "cell": "B10"}\`
+-> \`{"formula": "=SUM(B2:B9)*1.08", "explanation": "Adds B2:B9 and 8% tax", "preview": "3815.75", "model": "qwen3:4b", "provider": "c0mpute"}\`
+
+Turns a plain-language question into ONE formula. The model runs on the c0mpute network (never OpenAI or Anthropic); answers take 20-100 seconds.
+Every formula is run through the engine before it comes back: if it fails or evaluates to an error, the model gets the error and one more try; still bad answers **422** with the reason.
+\`preview\` is the formula's value with the context's cells filled in. One call against your plan, like the other tools (402 when over).
+
+\`context\` (optional, under 8 KB) is what the sheet looks like near the cell; the sk33p app builds it for you. Cells are tab separated with column letters across and row numbers down:
+
+\`\`\`
+sheet: Budget
+active cell: B10
+used range: A1:B9
+cells (tab separated; first field is the row number):
+	A	B
+1	Item	Cost
+2	Desk	489
+\`\`\`
+
+The engine has no ^ operator, so formulas use POWER(). No charts or macros: one formula per question.
+
 ### GET /api/v1/me
 Your plan, calls today and limits.
 
@@ -243,7 +266,7 @@ Remote server (streamable HTTP): \`${o}/mcp\`
 {"mcpServers": {"sk33p": {"type": "http", "url": "${o}/mcp", "headers": {"Authorization": "Bearer sk33p_..."}}}}
 \`\`\`
 
-Tools: eval, read_range, write_cells, list_sheets, convert (files as base64), usage, upgrade.
+Tools: eval, read_range, write_cells, list_sheets, convert (files as base64), ask (question -> one checked formula, on c0mpute), usage, upgrade.
 
 Local, unlimited, no account: install the app and run \`sk33p mcp\` (stdio; the same tools on file paths).
 
@@ -286,7 +309,7 @@ function md(src: string): string {
 }
 
 export function docsPage(cfg: Config): string {
-  return layout(cfg, { title: 'Docs · sk33p API and MCP', description: 'sk33p API and MCP reference: eval, read, write, sheets, convert; limits, keys and Pro.', path: '/docs', body: `<div class="doc">${md(docsMarkdown(cfg))}<p class="note">This page as Markdown: <a href="/docs.md">/docs.md</a></p></div>` })
+  return layout(cfg, { title: 'Docs · sk33p API and MCP', description: 'sk33p API and MCP reference: eval, read, write, sheets, convert, ask; limits, keys and Pro.', path: '/docs', body: `<div class="doc">${md(docsMarkdown(cfg))}<p class="note">This page as Markdown: <a href="/docs.md">/docs.md</a></p></div>` })
 }
 
 export function llmsTxt(cfg: Config): string {
@@ -295,7 +318,8 @@ export function llmsTxt(cfg: Config): string {
 > A terminal spreadsheet (TUI + CLI, MIT) and a hosted Excel-compatible formula engine (API + remote MCP) with 344 functions that reads and writes .xlsx.
 
 - [Docs (Markdown)](${cfg.origin}/docs.md): every endpoint, MCP tool, limit and price
-- [Remote MCP](${cfg.origin}/mcp): streamable HTTP; tools eval, read_range, write_cells, list_sheets, convert, usage, upgrade
+- [Remote MCP](${cfg.origin}/mcp): streamable HTTP; tools eval, read_range, write_cells, list_sheets, convert, ask, usage, upgrade
+- Ask (\`POST ${cfg.origin}/api/v1/ask\` or the MCP \`ask\` tool): a plain-language question about a sheet becomes one engine-checked formula, written by models on the c0mpute network
 - [Free API key](${cfg.origin}/key)
 - [Pro](${cfg.origin}/upgrade): $${cfg.proUsd} per ${cfg.proDays} days via CoinPay
 - [Source](${REPO})

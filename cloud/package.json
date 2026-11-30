@@ -8,6 +8,7 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@profullstack/ai-providers": "^0.3.3",
     "@profullstack/coinpay-onboard": "^0.5.1",
     "@profullstack/footer": "^0.7.2",
     "hono": "^4.13.23"

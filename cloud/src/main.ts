@@ -20,5 +20,5 @@ refresh()
 setInterval(refresh, 60 * 60_000).unref?.()
 
 const port = Number(process.env.PORT ?? 8811)
-Bun.serve({ port, hostname: process.env.HOST ?? '0.0.0.0', fetch: app.fetch, idleTimeout: 60 })
+Bun.serve({ port, hostname: process.env.HOST ?? '0.0.0.0', fetch: app.fetch, idleTimeout: 255 }) // Ask waits up to 120 s on c0mpute; 255 is Bun's max
 console.log(`sk33p cloud on :${port} (${cfg.origin}), payments ${cfg.coinpay ? 'on' : 'OFF'}, sandbox ${cfg.sandbox ? 'prlimit' : 'off'}`)
