@@ -118,14 +118,30 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", libzip.join("lib").display());
     println!("cargo:rustc-link-search=native={}", libzip.join("lib64").display());
     println!("cargo:rustc-link-search=native={}", tp.join("pugixml/build").display());
-    for l in ["SkSpreadSheet", "SkFormat", "SkRoot", "zip", "pugixml"] {
+    // The engine skips its own static libzip / pugixml when Homebrew or the
+    // distro already has one, so fall back to those directories.
+    for dir in [
+        "/opt/homebrew/opt/libzip/lib",
+        "/usr/local/opt/libzip/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+    ] {
+        if Path::new(dir).exists() {
+            println!("cargo:rustc-link-search=native={dir}");
+        }
+    }
+    for l in ["SkSpreadSheet", "SkFormat", "SkRoot"] {
         println!("cargo:rustc-link-lib=static={l}");
     }
+    // Static when the bundled archive exists, else whatever the system provides.
+    let bundled_zip = libzip.join("lib/libzip.a").exists();
+    println!("cargo:rustc-link-lib={}zip", if bundled_zip { "static=" } else { "" });
+    let bundled_pugi = tp.join("pugixml/build/libpugixml.a").exists();
+    println!("cargo:rustc-link-lib={}pugixml", if bundled_pugi { "static=" } else { "" });
     println!("cargo:rustc-link-lib=dylib=z");
     let target = env::var("TARGET").unwrap();
     if target.contains("apple") {
         println!("cargo:rustc-link-lib=dylib=c++");
-        println!("cargo:rustc-link-lib=dylib=bz2");
     } else {
         println!("cargo:rustc-link-lib=dylib=stdc++");
     }

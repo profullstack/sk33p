@@ -32,10 +32,15 @@ jobs:
           submodules: recursive
       - name: deps (linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y -q cmake zlib1g-dev
+        # no system libzip/pugixml: the engine then builds static copies into the binary
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q cmake zlib1g-dev
+          sudo apt-get remove -y -q libzip-dev libpugixml-dev || true
       - name: deps (macos)
         if: runner.os == 'macOS'
-        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+        run: |
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          brew uninstall --ignore-dependencies libzip pugixml 2>/dev/null || true
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
@@ -44,13 +49,18 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock', 'engine', 'shim/**', 'patches/**', 'build.rs') }}
-      - name: test
-        run: cargo test --release -- --nocapture
       - name: build
-        run: cargo build --release
+        run: cargo build --release --all-targets -vv 2>&1 | grep -vE "^\s*$|warning:" | tail -200
+        env:
+          CARGO_TERM_PROGRESS_WHEN: never
+      - name: test
+        timeout-minutes: 5
+        run: cargo test --release -- --nocapture
       - name: smoke
         run: |
           ./target/release/sk33p --version
+          if [ "$RUNNER_OS" = macOS ]; then otool -L target/release/sk33p; else ldd target/release/sk33p; fi | tee /tmp/deps
+          ! grep -E "libzip|pugixml" /tmp/deps
           ./target/release/sk33p eval '=SUM(1,2,3)' '=PMT(5%/12,360,-300000)' '=TEXTJOIN("-",TRUE,"a","b")'
           ./target/release/sk33p set /tmp/smoke.xlsx A1 2 A2 '=A1^10'
           ./target/release/sk33p cat /tmp/smoke.xlsx
