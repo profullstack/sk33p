@@ -1,3 +1,4 @@
+mod ask;
 mod cli;
 mod demo;
 mod engine;
@@ -16,6 +17,7 @@ fn main() {
             Ok(())
         }
         Some("mcp") => mcp::serve(),
+        Some("ask") => ask::cmd(&args[1..]),
         Some("snapshot") => tui::snapshot_cmd(&args[1..]),
         Some("demo") => (|| {
             let out = args.get(1).cloned().unwrap_or_else(|| "sk33p-demo.xlsx".into());
@@ -115,6 +117,74 @@ mod tests {
         let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_range","arguments":{"path": book, "range":"A1:A2","formulas":true}}})).unwrap();
         let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("1024") && text.contains("=POWER(A1,10)"), "{text}");
+
+        // TUI Ask against a stand-in for the cloud endpoint.
+        {
+            let (url, seen) = fake_ask_server();
+            std::env::set_var("SK33P_API", &url);
+            std::env::set_var("SK33P_KEY", "sk33p_test_not_a_real_key");
+            let mut e = Engine::new().unwrap();
+            e.set(1, 1, "10").unwrap();
+            e.set(2, 1, "20").unwrap();
+            let _e = crate::tui::ask_flow_for_test(e);
+            let reqs = seen.lock().unwrap().clone();
+            assert!(reqs.len() >= 2, "{reqs:?}");
+            let first = &reqs[0];
+            assert!(first.starts_with("POST /api/v1/ask "), "{first}");
+            assert!(first.to_lowercase().contains("authorization: bearer sk33p_test_not_a_real_key"), "{first}");
+            let body: serde_json::Value = serde_json::from_str(first.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            assert_eq!(body["question"], "sum of A1:A2");
+            assert_eq!(body["cell"], "A3");
+            assert_eq!(body["sheet"], "Sheet1");
+            let ctx = body["context"].as_str().unwrap();
+            assert!(ctx.contains("active cell: A3") && ctx.contains("1\t10\n2\t20\n"), "{ctx}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A one-thread HTTP server that answers like /api/v1/ask: a formula for most
+    /// questions, a 402 for any question containing "fail". Records each request.
+    fn fake_ask_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let rec = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { continue };
+                let mut buf = vec![];
+                let mut chunk = [0u8; 4096];
+                // read headers, then content-length bytes
+                loop {
+                    let n = s.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(i) = text.find("\r\n\r\n") {
+                        let len = text[..i]
+                            .lines()
+                            .find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).to_string();
+                rec.lock().unwrap().push(req.clone());
+                let (status, body) = if req.contains("fail") {
+                    ("402 Payment Required", r#"{"error":"daily limit reached (10 calls on anon)","next":{"web":"https://sk33p.test/key"}}"#)
+                } else {
+                    // slow enough that the UI sees the pending state
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    ("200 OK", r#"{"formula":"=SUM(A1:A2)","explanation":"Adds A1 and A2","preview":"30","model":"qwen3:4b","provider":"c0mpute"}"#)
+                };
+                let _ = write!(s, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (url, seen)
     }
 }

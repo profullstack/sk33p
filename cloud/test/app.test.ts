@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { signWebhook } from '@profullstack/coinpay-onboard'
 import { createApp, configFromEnv, type Config } from '../src/app.ts'
 import { Store } from '../src/store.ts'
+import { contextCells, parseAnswer, type AiFn, type AiRequest } from '../src/ask.ts'
 
 // SK33P_BIN must point at a built sk33p (e.g. a release binary).
 const BIN = process.env.SK33P_BIN ?? 'sk33p'
@@ -138,7 +139,7 @@ describe('MCP', () => {
     const rpc = async (method: string, params: unknown = {}, key?: string) => (await (await json('/mcp', { jsonrpc: '2.0', id: 1, method, params }, { key })).json()) as any
     expect((await rpc('initialize', { protocolVersion: '2025-06-18' })).result.serverInfo.name).toBe('sk33p')
     const names = (await rpc('tools/list')).result.tools.map((t: any) => t.name)
-    expect(names).toEqual(['eval', 'read_range', 'write_cells', 'list_sheets', 'convert', 'usage', 'upgrade'])
+    expect(names).toEqual(['eval', 'read_range', 'write_cells', 'list_sheets', 'convert', 'ask', 'usage', 'upgrade'])
     const call = await rpc('tools/call', { name: 'eval', arguments: { formulas: ['=TEXTJOIN("-",TRUE,"a","b")'] } })
     expect(call.result.structuredContent.results[0].value).toBe('a-b')
     const usage = await rpc('tools/call', { name: 'usage', arguments: {} })
@@ -163,5 +164,130 @@ describe('pages', () => {
     expect((await req('/.well-known/openwebring.json')).status).toBe(200)
     expect(await (await req('/healthz')).json()).toEqual({ ok: true })
     expect((await req('/nope')).status).toBe(404)
+  })
+})
+
+/** A stand-in for c0mpute: answers from a script, records every prompt. */
+function fakeAi(...answers: string[]) {
+  const calls: AiRequest[] = []
+  const ai: AiFn = async (req) => {
+    calls.push(req)
+    const text = answers[Math.min(calls.length - 1, answers.length - 1)]!
+    return { text, model: 'qwen3:4b', provider: 'c0mpute' }
+  }
+  return { ai, calls }
+}
+
+const CONTEXT = 'sheet: Budget\nactive cell: B4\nused range: A1:B3\ncells (tab separated; first field is the row number):\n\tA\tB\n1\tItem\tCost\n2\tDesk\t100\n3\tLamp\t50\n'
+
+describe('ask', () => {
+  test('question -> checked formula with a preview from the context cells', async () => {
+    const { ai, calls } = fakeAi('<think>sum the costs then add tax</think>\n```json\n{"formula": "=SUM(B2:B3)*1.08", "explanation": "Adds the costs plus 8% tax"}\n```')
+    const { json } = setup({ ai })
+    const r = await json('/api/v1/ask', { question: '?total cost plus 8% tax', context: CONTEXT, sheet: 'Budget', cell: 'B4' })
+    expect(r.status).toBe(200)
+    expect(r.headers.get('x-sk33p-plan')).toBe('anon')
+    expect(r.headers.get('x-sk33p-remaining')).toBe('9')
+    const j: any = await r.json()
+    expect(j).toEqual({ formula: '=SUM(B2:B3)*1.08', explanation: 'Adds the costs plus 8% tax', preview: '162', model: 'qwen3:4b', provider: 'c0mpute' })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.system).toContain('NO ^ operator')
+    expect(calls[0]!.user).toContain('Question: total cost plus 8% tax')
+    expect(calls[0]!.user).toContain('cell B4')
+    expect(calls[0]!.user).toContain('2\tDesk\t100')
+  })
+
+  test('without context the formula is checked with eval', async () => {
+    const { ai } = fakeAi('{"formula": "POWER(2,10)", "explanation": "two to the tenth"}')
+    const { json } = setup({ ai })
+    const j: any = await (await json('/api/v1/ask', { question: '2 to the power 10' })).json()
+    expect(j.formula).toBe('=POWER(2,10)')
+    expect(j.preview).toBe('1024')
+  })
+
+  test('an invalid formula is retried once with the error, then 422', async () => {
+    const bad = fakeAi('{"formula": "=NOSUCHFN(B2:B3)", "explanation": "x"}', '{"formula": "=SUM(B2:B3)", "explanation": "Adds the costs"}')
+    const a = setup({ ai: bad.ai })
+    const ok: any = await (await a.json('/api/v1/ask', { question: 'total', context: CONTEXT, cell: 'B4' })).json()
+    expect(ok.formula).toBe('=SUM(B2:B3)')
+    expect(ok.preview).toBe('150')
+    expect(bad.calls).toHaveLength(2)
+    expect(bad.calls[1]!.user).toContain('did not work (=NOSUCHFN(B2:B3)')
+
+    const worse = fakeAi('{"formula": "=1/0", "explanation": "x"}', 'I cannot help with that.')
+    const b = setup({ ai: worse.ai })
+    const r = await b.json('/api/v1/ask', { question: 'divide by zero', context: CONTEXT })
+    expect(r.status).toBe(422)
+    expect(((await r.json()) as any).error).toContain('no working formula')
+    expect(worse.calls).toHaveLength(2)
+    expect(worse.calls[1]!.user).toContain('#DIV/0!')
+  })
+
+  test('metered like every tool: 402 when over, no model call', async () => {
+    const { ai, calls } = fakeAi('{"formula": "=1+1", "explanation": "two"}')
+    const { json, cfg } = setup({ ai })
+    for (let i = 0; i < cfg.limits.anon.calls; i++) expect((await json('/api/v1/eval', { formulas: ['=1'] })).status).toBe(200)
+    const r = await json('/api/v1/ask', { question: 'one plus one' })
+    expect(r.status).toBe(402)
+    const j: any = await r.json()
+    expect(j.next.web).toBe('https://sk33p.test/key')
+    expect(calls).toHaveLength(0)
+  })
+
+  test('no key uses the anonymous quota; a key uses its plan', async () => {
+    const { ai } = fakeAi('{"formula": "=1+1", "explanation": "two"}')
+    const { json, req } = setup({ ai })
+    const anon = await json('/api/v1/ask', { question: 'one plus one' })
+    expect(anon.status).toBe(200)
+    expect(anon.headers.get('x-sk33p-plan')).toBe('anon')
+    expect(anon.headers.get('x-sk33p-remaining')).toBe('9')
+    const { key } = (await (await json('/api/v1/keys', { email: 'asker@example.com' })).json()) as any
+    const keyed = await json('/api/v1/ask', { question: 'one plus one' }, { key })
+    expect(keyed.headers.get('x-sk33p-plan')).toBe('free')
+    expect(keyed.headers.get('x-sk33p-remaining')).toBe('99')
+    expect(((await (await req('/api/v1/me', { key })).json()) as any).calls_today).toBe(1)
+  })
+
+  test('bad input, model down, Ask off', async () => {
+    const { json } = setup({ ai: fakeAi('{}').ai })
+    expect((await json('/api/v1/ask', { question: '' })).status).toBe(400)
+    expect((await json('/api/v1/ask', { question: 'x', context: 'y'.repeat(20_000) })).status).toBe(400)
+    const down = setup({
+      ai: async () => {
+        throw new Error('no free node')
+      },
+    })
+    const r = await down.json('/api/v1/ask', { question: 'total' })
+    expect(r.status).toBe(502)
+    expect(((await r.json()) as any).error).toContain('no free node')
+    const off = setup({ ai: null })
+    expect((await off.json('/api/v1/ask', { question: 'total' })).status).toBe(503)
+  })
+
+  test('MCP ask tool', async () => {
+    const { ai } = fakeAi('{"formula": "=SUM(B2:B3)", "explanation": "Adds the costs"}')
+    const { json } = setup({ ai })
+    const r: any = await (await json('/mcp', { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'ask', arguments: { question: 'total', context: CONTEXT, cell: 'B4' } } })).json()
+    expect(r.result.isError).toBeUndefined()
+    expect(r.result.structuredContent).toMatchObject({ formula: '=SUM(B2:B3)', preview: '150', provider: 'c0mpute' })
+    const usage: any = await (await json('/mcp', { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'usage', arguments: {} } })).json()
+    expect(usage.result.structuredContent.calls_today).toBe(1)
+  })
+
+  test('answer and context parsing', () => {
+    expect(parseAnswer('<think>hmm {"formula": "=WRONG()"}</think>{"formula":"=A1*2","explanation":"double"}')).toEqual({ formula: '=A1*2', explanation: 'double' })
+    expect(parseAnswer('Sure! `=SUM(A1:A3)`')).toEqual({ formula: '=SUM(A1:A3)', explanation: '' })
+    expect(() => parseAnswer('<think>never closed {"formula": "=1"}')).toThrow()
+    expect(parseAnswer(`{"formula":"SUM(A1)","explanation":"${'x'.repeat(300)}"}`).explanation.length).toBe(140)
+    expect(contextCells(CONTEXT)).toEqual({ A1: 'Item', B1: 'Cost', A2: 'Desk', B2: '100', A3: 'Lamp', B3: '50' })
+  })
+
+  test('the production router can only reach c0mpute', async () => {
+    const cfg = configFromEnv({ SK33P_BIN: BIN, OPENAI_API_KEY: 'sk-not-used', ANTHROPIC_API_KEY: 'sk-ant-not-used', C0MPUTE_DISABLED: '1' })
+    expect(cfg.ai).toBeFunction()
+    // With c0mpute switched off nothing else is tried: the paid keys are never wired in.
+    await expect(cfg.ai!({ system: 's', user: 'u' })).rejects.toThrow()
+    const src = await Bun.file(new URL('../src/ask.ts', import.meta.url)).text()
+    expect(src).not.toMatch(/from ['"](openai|@anthropic-ai\/sdk)['"]/)
   })
 })

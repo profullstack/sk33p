@@ -1,6 +1,6 @@
 [package]
 name = "sk33p"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.75"
 license = "MIT"
@@ -15,6 +15,7 @@ build = "build.rs"
 [dependencies]
 serde_json = "1"
 hqtui = { git = "https://github.com/profullstack/hqtui" }
+ureq = { version = "2", default-features = false, features = ["tls"] }
 
 [build-dependencies]
 cc = "1"

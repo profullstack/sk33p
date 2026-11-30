@@ -13,6 +13,7 @@ import { CoinPay, CoinPayError, readWebhook, verifyWebhook } from '@profullstack
 import { descriptorResponse } from '@profullstack/footer'
 import { runTool, safeName, withExt, ToolError, FORMATS, type FileIn } from './engine.ts'
 import { Store, type Key, type Plan } from './store.ts'
+import { ask, c0mputeAi, type AiFn } from './ask.ts'
 import { docsMarkdown, docsPage, homePage, keyPage, llmsTxt, messagePage, upgradePage } from './page.ts'
 
 export type Limits = { calls: number; maxBytes: number }
@@ -27,6 +28,8 @@ export type Config = {
   coinpay: { baseUrl: string; apiKey: string; businessId: string; webhookSecret: string; fetch?: typeof fetch } | null
   /** Key mints per IP per day. */
   mintsPerIp: number
+  /** The Ask model call (c0mpute only). null turns Ask off. */
+  ai: AiFn | null
 }
 
 export const DEFAULT_LIMITS: Record<Plan, Limits> = {
@@ -93,6 +96,20 @@ export const TOOLS = [
       $defs: { file: fileSchema() },
     },
   },
+  {
+    name: 'ask',
+    description: 'Ask in plain language for ONE spreadsheet formula (runs on the c0mpute network). The formula is checked by the engine before it comes back with a one-line explanation and its preview value. Send the cells it should use as context (TSV with column letters and row numbers). Counts as one call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'e.g. "sum of B2:B9 plus 8% tax"' },
+        context: { type: 'string', description: 'optional, under 8 KB: "sheet: S\\nactive cell: C10\\ncells:\\n\\tA\\tB\\n1\\tItem\\tCost\\n2\\tDesk\\t489"' },
+        sheet: { type: 'string' },
+        cell: { type: 'string', description: 'where the formula will go, e.g. C10' },
+      },
+      required: ['question'],
+    },
+  },
 ] as const
 
 function fileSchema() {
@@ -152,6 +169,19 @@ export async function callTool(name: string, a: Record<string, any>, cfg: Config
       const r = await runTool('convert', { input: f.name, output: out, ...sheet }, [f], out, run)
       if (!r.file) throw new ToolError('the engine wrote no file', 422)
       return { file: r.file }
+    }
+    case 'ask': {
+      // Checked in the engine: with the context's cells filled in when there are any.
+      const evaluate = async (formula: string, cells: Record<string, string>, cell: string | null) => {
+        if (!Object.keys(cells).length) {
+          const r = await runTool('eval', { formulas: [formula] }, [], null, run)
+          return String((r.result as any)?.[0]?.value ?? '')
+        }
+        const at = cell ?? (cells.Z999 === undefined ? 'Z999' : 'ZZ9999')
+        const r = await runTool('write_cells', { path: 'ask.sker', cells: { ...cells, [at]: formula } }, [], null, run)
+        return String((r.result as any)?.values?.[at] ?? '')
+      }
+      return { ...(await ask(a, cfg.ai, evaluate)) }
     }
   }
   throw new ToolError(`unknown tool ${name}`, 404)
@@ -338,13 +368,13 @@ export function createApp(store: Store, cfg: Config) {
     return c.json(out)
   }
 
-  const routes: Record<string, string> = { eval: 'eval', read: 'read_range', write: 'write_cells', sheets: 'list_sheets', convert: 'convert' }
+  const routes: Record<string, string> = { eval: 'eval', read: 'read_range', write: 'write_cells', sheets: 'list_sheets', convert: 'convert', ask: 'ask' }
   for (const [path, tool] of Object.entries(routes)) {
     app.post(`/api/v1/${path}`, async (c) => {
       try {
         const ct = c.req.header('content-type') ?? ''
         // Raw upload: curl --data-binary @budget.xlsx '.../api/v1/convert?name=budget.xlsx&to=csv'
-        if (!ct.includes('json') && path !== 'eval') {
+        if (!ct.includes('json') && path !== 'eval' && path !== 'ask') {
           const buf = Buffer.from(await c.req.arrayBuffer())
           const q = c.req.query()
           const args: Record<string, any> = { ...q, file: { name: q.name ?? 'upload.xlsx', data: buf.toString('base64') } }
@@ -387,7 +417,7 @@ export function createApp(store: Store, cfg: Config) {
     const toolText = (v: unknown, isError = false) => ok({ content: [{ type: 'text', text: typeof v === 'string' ? v : JSON.stringify(v) }], ...(isError ? { isError: true } : { structuredContent: v }) })
     switch (m.method) {
       case 'initialize':
-        return ok({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'sk33p', version: '0.1.0' }, instructions: `Spreadsheet engine (344 Excel functions, .xlsx in and out). Files go in and out as base64. Free: ${cfg.limits.free.calls} calls/day with a key from ${cfg.origin}/key; Pro via the upgrade tool.` })
+        return ok({ protocolVersion: m.params?.protocolVersion ?? '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'sk33p', version: '0.2.0' }, instructions: `Spreadsheet engine (344 Excel functions, .xlsx in and out). ask turns a question into one checked formula (c0mpute). Files go in and out as base64. Free: ${cfg.limits.free.calls} calls/day with a key from ${cfg.origin}/key; Pro via the upgrade tool.` })
       case 'ping':
         return ok({})
       case 'tools/list':
@@ -441,5 +471,6 @@ export function configFromEnv(env: Record<string, string | undefined> = process.
     sandbox: env.SANDBOX !== '0',
     coinpay,
     mintsPerIp: n('MINTS_PER_IP', 5),
+    ai: env.ASK_DISABLED === '1' ? null : c0mputeAi(env),
   }
 }
