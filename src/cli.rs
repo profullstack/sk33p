@@ -20,6 +20,18 @@ USAGE
                                        ask c0mpute for a formula (via $SK33P_API, key from
                                        $SK33P_KEY or ~/.config/sk33p/key; anonymous quota without)
   sk33p mcp                            run a Model Context Protocol server on stdio
+
+BACKUPS (free, on c0mpute, end-to-end encrypted on this machine)
+  sk33p login [--no-browser]           sign in with c0mpute (browser, OAuth + PKCE)
+  sk33p login --token c0k_...          or store a c0mpute API key (headless machines)
+  sk33p logout                         forget (and revoke) the c0mpute sign-in
+  sk33p backup FILE [--name NAME]      encrypt FILE here and store it on c0mpute (max 100 MiB)
+  sk33p backups [--json]               list backups: name, size, date
+  sk33p restore NAME [-o OUT] [--force]
+                                       fetch and decrypt a backup
+  sk33p backup --rm NAME               delete a backup
+    each asks for your backup passphrase (or --keyfile PATH, $SK33P_BACKUP_KEYFILE,
+    $SK33P_PASSPHRASE). It never leaves this machine; lose it and the backups are gone.
   sk33p --version | --help
 
 TUI KEYS

@@ -141,12 +141,13 @@ note.textContent=(r.headers.get('x-sk33p-remaining')??'?')+' tries left today.'}
 <div class="grid">
 <div class="card price"><h3>Terminal</h3><div class="amt">$0 <small>forever, MIT</small></div><ul><li>TUI, CLI and local MCP</li><li>Runs on your machine, no limits</li><li>Linux x86_64 / arm64, macOS arm64</li></ul><a class="btn ghost" href="${REPO}">Install</a></div>
 <div class="card price"><h3>Free API</h3><div class="amt">$0 <small>with an email</small></div><ul><li>${L.free.calls} API + MCP calls a day</li><li>Files up to ${Math.round(L.free.maxBytes / 1048576)} MB</li><li>All tools: eval, read, write, sheets, convert, ask</li></ul><a class="btn ghost" href="/key">Get a free key</a></div>
+<div class="card price"><h3>Back up to c0mpute</h3><div class="amt">$0 <small>sign in with c0mpute</small></div><ul><li>Encrypted on your machine before upload; neither sk33p nor c0mpute can read it</li><li>Quantum-safe: XChaCha20-Poly1305, 256-bit keys, Argon2id passphrase key</li><li>Workbooks up to 100 MB each, 3 copies on the c0mpute network</li><li><code>sk33p login</code> then <code>sk33p backup budget.xlsx</code></li></ul><a class="btn ghost" href="/docs#back-up-to-c0mpute-free">How it works</a></div>
 <div class="card price hot"><h3>Pro</h3><div class="amt">$${cfg.proUsd} <small>per ${cfg.proDays} days</small></div><ul><li>${L.pro.calls.toLocaleString('en-US')} calls a day</li><li>Files up to ${Math.round(L.pro.maxBytes / 1048576)} MB</li><li>Pay with any coin or PayPal via CoinPay</li><li>No subscription: buy more days when you want</li></ul><a class="btn" href="/upgrade">Go Pro</a></div>
 </div></section>
 
 <section><h2>Questions</h2>
 <details><summary>What is the engine?</summary><p>SkeeptoEngine, a C++20 calculation core by Stéphane Allez (MIT): 344 worksheet functions including dynamic arrays, XLOOKUP, LET, LAMBDA helpers and financial solvers. sk33p is an independent Rust frontend for it.</p></details>
-<details><summary>Do you keep my files?</summary><p>No. Each call runs in a fresh, sandboxed process in a scratch directory that is deleted when the call ends. We store your key's hash, your email and a daily call count.</p></details>
+<details><summary>Do you keep my files?</summary><p>The hosted API keeps nothing: each call runs in a fresh, sandboxed process in a scratch directory that is deleted when the call ends. We store your key's hash, your email and a daily call count.</p><p>Optional free backups (<code>sk33p backup</code>) go to your own c0mpute storage, not to us, and are encrypted on your machine before upload with a passphrase or keyfile that never leaves it. Neither sk33p nor c0mpute can read them, or see their file names; the network holds ciphertext and its size. Lose the passphrase and nobody can recover them.</p></details>
 <details><summary>What happens when I hit the limit?</summary><p>The API answers 402 with the next step (a free key, or Pro) instead of a bare error. Counts reset at midnight UTC.</p></details>
 <details><summary>Anything Excel does that sk33p does not?</summary><p>No <code>^</code> operator (use <code>POWER()</code>), one workbook per process, no charts or macros. Number formats from .xlsx are applied.</p></details>
 </section>
@@ -269,6 +270,32 @@ Remote server (streamable HTTP): \`${o}/mcp\`
 Tools: eval, read_range, write_cells, list_sheets, convert (files as base64), ask (question -> one checked formula, on c0mpute), usage, upgrade.
 
 Local, unlimited, no account: install the app and run \`sk33p mcp\` (stdio; the same tools on file paths).
+
+## Back up to c0mpute (free)
+
+End-to-end encrypted workbook backups on the c0mpute network, free for anyone with a c0mpute account. Everything below runs in the \`sk33p\` app on your machine; the hosted API is not involved and keeps nothing.
+
+\`\`\`
+sk33p login                      # Sign in with c0mpute (browser; OAuth 2.1 + PKCE, scope storage:write)
+sk33p login --token c0k_...      # or a c0mpute API key, on a machine without a browser
+sk33p backup budget.xlsx         # asks for your backup passphrase the first time
+sk33p backups                    # name, size, date (from your encrypted index)
+sk33p restore budget.xlsx -o budget.xlsx
+sk33p backup --rm budget.xlsx
+sk33p logout
+\`\`\`
+
+Use \`--keyfile PATH\` (created with 32 random bytes if missing), \`$SK33P_BACKUP_KEYFILE\` or \`$SK33P_PASSPHRASE\` instead of typing a passphrase. The local MCP server (\`sk33p mcp\`) has the same as tools: backup, list_backups, restore.
+
+**Encryption (quantum-safe).** 256-bit symmetric encryption (XChaCha20-Poly1305) with an Argon2id key: your passphrase goes through Argon2id (64 MiB, 3 passes) to a 256-bit key that wraps a fresh random 256-bit key per file. There is no public-key step in sk33p's encryption, so a quantum computer gains only Grover's square-root speedup (about 128-bit strength left). The header records the format version and algorithm ids, and every byte of it is authenticated.
+
+**What c0mpute sees.** Each encrypted file is then packaged in c0mpute's private-storage format and kept in 3 copies by c0mpute nodes. That envelope uses X25519 (a copy of its key wrapped to your c0mpute storage identity) and ed25519 (authenticating the upload to the network); they protect no readable data, since what they wrap is already sk33p ciphertext. File names are inside an encrypted index, never sent in the clear. c0mpute sees ciphertext, padded sizes and upload times.
+
+**Free limits.** sk33p caps each backup at 100 MB. c0mpute's app-upload limits per account: 4 GiB per upload, 20 GiB per 24 hours, 200 GiB in all, 60 uploads an hour.
+
+**Once per account.** c0mpute needs a storage identity linked to your account: \`c0mpute storage key init\` then \`c0mpute storage key link\` with the c0mpute CLI.
+
+**No recovery.** Lose the passphrase or keyfile and the backups cannot be opened by anyone.
 
 ## The app
 

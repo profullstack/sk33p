@@ -1,9 +1,13 @@
 mod ask;
+mod backup;
+mod c0mpute;
 mod cli;
 mod demo;
 mod engine;
 mod mcp;
+mod sealed;
 mod tui;
+mod vault;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -18,6 +22,7 @@ fn main() {
         }
         Some("mcp") => mcp::serve(),
         Some("ask") => ask::cmd(&args[1..]),
+        Some(cmd @ ("login" | "logout" | "backup" | "backups" | "restore")) => backup::cmd(cmd, &args[1..]),
         Some("snapshot") => tui::snapshot_cmd(&args[1..]),
         Some("demo") => (|| {
             let out = args.get(1).cloned().unwrap_or_else(|| "sk33p-demo.xlsx".into());
