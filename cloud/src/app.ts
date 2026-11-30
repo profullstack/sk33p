@@ -13,7 +13,7 @@ import { CoinPay, CoinPayError, readWebhook, verifyWebhook } from '@profullstack
 import { descriptorResponse } from '@profullstack/footer'
 import { runTool, safeName, withExt, ToolError, FORMATS, type FileIn } from './engine.ts'
 import { Store, type Key, type Plan } from './store.ts'
-import { ask, c0mputeAi, type AiFn } from './ask.ts'
+import { ask, houseAi, type AiFn } from './ask.ts'
 import { docsMarkdown, docsPage, homePage, keyPage, llmsTxt, messagePage, upgradePage } from './page.ts'
 
 export type Limits = { calls: number; maxBytes: number }
@@ -471,6 +471,6 @@ export function configFromEnv(env: Record<string, string | undefined> = process.
     sandbox: env.SANDBOX !== '0',
     coinpay,
     mintsPerIp: n('MINTS_PER_IP', 5),
-    ai: env.ASK_DISABLED === '1' ? null : c0mputeAi(env),
+    ai: env.ASK_DISABLED === '1' ? null : houseAi(env),
   }
 }

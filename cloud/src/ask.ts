@@ -1,9 +1,10 @@
 /**
  * Ask: a plain-language question about a sheet in, one checked formula out.
  *
- * The model runs on the c0mpute network only. The router is built from the
- * C0MPUTE_* variables alone with the paid fallback off, so OpenAI and
- * Anthropic are never constructed, whatever else is in the environment.
+ * House rule (2026-11-30): c0mpute first, then OpenAI / Anthropic (alternating,
+ * via @profullstack/ai-providers) when c0mpute fails or times out. The fallback
+ * exists only when a paid key is configured and AI_PAID_FALLBACK is not "off";
+ * without one the router can reach c0mpute and nothing else.
  *
  * Every formula is run through the engine before it is returned: if it fails
  * or evaluates to an error value, the model gets the error and one more try.
@@ -31,21 +32,42 @@ Rules:
 Answer with JSON only, no prose and no code fences:
 {"formula": "=...", "explanation": "what it does, at most 140 characters"}`
 
-/** A router that can only ever reach c0mpute. */
-export function c0mputeAi(env: Record<string, string | undefined>): AiFn {
-  const only: Record<string, string> = {}
-  for (const [k, v] of Object.entries(env)) if (k.startsWith('C0MPUTE_') && v) only[k] = v
-  only.C0MPUTE_MODELS ||= DEFAULT_MODELS
-  only.C0MPUTE_TIMEOUT_MS ||= '120000'
-  only.AI_PAID_FALLBACK = 'off'
-  const router = createAiProviders({ env: only, paidFallback: false })
-  const timeoutMs = Number(only.C0MPUTE_TIMEOUT_MS) || 120_000
+const PAID_KEYS = /^(OPENAI_API_KEY|ANTHROPIC_API_KEY|AI_OPENAI_MODEL|AI_ANTHROPIC_MODEL)$/
+
+/**
+ * c0mpute first; OpenAI then Anthropic only when a key is configured. With a
+ * fallback, c0mpute gets a shorter timeout (default 45 s) so a waiting user is
+ * actually helped by it; without one, c0mpute gets the full 120 s.
+ */
+export function houseAi(env: Record<string, string | undefined>, opts: { fetch?: typeof fetch } = {}): AiFn {
+  const pick: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) if (v && (k.startsWith('C0MPUTE_') || PAID_KEYS.test(k))) pick[k] = v
+  const paid = !/^(0|false|no|off)$/i.test(env.AI_PAID_FALLBACK ?? '') && Boolean(pick.OPENAI_API_KEY || pick.ANTHROPIC_API_KEY)
+  if (!paid) {
+    delete pick.OPENAI_API_KEY
+    delete pick.ANTHROPIC_API_KEY
+  }
+  pick.C0MPUTE_MODELS ||= DEFAULT_MODELS
+  const c0Timeout = Number(pick.C0MPUTE_TIMEOUT_MS) || (paid ? 45_000 : 120_000)
+  pick.C0MPUTE_TIMEOUT_MS = String(c0Timeout)
+  pick.AI_PAID_FALLBACK = paid ? 'on' : 'off'
+  const f = opts.fetch ? { fetch: opts.fetch } : {}
+  const router = createAiProviders({
+    env: pick,
+    paidFallback: paid,
+    c0mpute: { timeoutMs: c0Timeout, ...f },
+    openai: { timeoutMs: 60_000, ...f },
+    anthropic: { timeoutMs: 60_000, ...f },
+  })
   return async ({ system, user }) => {
-    const r = await router.generateText({ system, user, json: true, maxTokens: 1500, temperature: 0.2, feature: 'sk33p-ask', timeoutMs, only: ['c0mpute'] } as any)
-    if (r.provider !== 'c0mpute') throw new Error(`refusing an answer from ${r.provider}`)
+    const r = await router.generateText({ system, user, json: true, maxTokens: 1500, temperature: 0.2, feature: 'sk33p-ask', ...(paid ? {} : { only: ['c0mpute'] }) } as any)
+    if (!paid && r.provider !== 'c0mpute') throw new Error(`refusing an answer from ${r.provider}`)
     return { text: r.text, model: r.model, provider: r.provider }
   }
 }
+
+/** @deprecated name kept for callers; same as houseAi. */
+export const c0mputeAi = houseAi
 
 /** Pull {formula, explanation} out of what a small model wrote. */
 export function parseAnswer(text: string): { formula: string; explanation: string } {
