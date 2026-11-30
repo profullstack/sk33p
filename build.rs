@@ -14,6 +14,25 @@ fn run(cmd: &mut Command) {
     assert!(status.success(), "command failed: {cmd:?}");
 }
 
+/// Cargo's NUM_JOBS is the CPU count, but an engine translation unit can take
+/// 1-2 GB in cc1plus, so 32 at once gets OOM-killed ("Terminated signal
+/// terminated program cc1plus"). Cap at one job per 2 GB of MemAvailable.
+fn default_jobs() -> usize {
+    let cpus: usize = env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    let avail_kb: Option<usize> = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
+        m.lines()
+            .find(|l| l.starts_with("MemAvailable:"))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|v| v.parse().ok())
+    });
+    let jobs = match avail_kb {
+        Some(kb) => cpus.min(kb / (2 * 1024 * 1024)).max(1),
+        None => cpus,
+    };
+    println!("cargo:warning=sk33p: building engine with {jobs} jobs (set SK33P_JOBS to override)");
+    jobs
+}
+
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let engine = root.join("engine");
@@ -51,7 +70,7 @@ fn main() {
 
     // 2. engine superbuild. GCC 15 no longer pulls <algorithm> in transitively,
     // and the engine uses the 4-argument std::lower_bound without including it.
-    let jobs = env::var("SK33P_JOBS").unwrap_or_else(|_| env::var("NUM_JOBS").unwrap_or("4".into()));
+    let jobs = env::var("SK33P_JOBS").unwrap_or_else(|_| default_jobs().to_string());
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let force = if msvc { "/FIalgorithm" } else { "-include algorithm" };
     let build_dir = out.join("engine-build");
