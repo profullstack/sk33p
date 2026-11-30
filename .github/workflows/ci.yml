@@ -44,11 +44,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v4
         with:
+          # Not target/: it holds the engine's ExternalProject stamps, but each
+          # sub-build's CMakeCache lives in the engine submodule tree, so a
+          # restored target/ fails with "Error: could not load cache".
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
-          key: ${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock', 'engine', 'shim/**', 'patches/**', 'build.rs') }}
+          key: ${{ matrix.os }}-cargo-registry-${{ hashFiles('Cargo.lock') }}
       - name: build
         run: cargo build --release --all-targets -vv 2>&1 | grep -vE "^\s*$|warning:" | tail -200
         env:

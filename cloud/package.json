@@ -1,0 +1,15 @@
+{
+  "name": "sk33p-cloud",
+  "private": true,
+  "type": "module",
+  "description": "sk33p.pwa.pit.world: hosted sk33p API and remote MCP (free tier + Pro via CoinPay)",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "@profullstack/coinpay-onboard": "^0.5.1",
+    "@profullstack/footer": "^0.7.2",
+    "hono": "^4.13.23"
+  }
+}
