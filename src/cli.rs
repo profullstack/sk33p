@@ -81,13 +81,8 @@ pub fn run(cmd: &str, rest: &[String]) -> Result<(), String> {
             if a.pos.is_empty() {
                 return Err("eval needs at least one formula".into());
             }
-            let mut e = Engine::new()?;
-            for (i, f) in a.pos.iter().enumerate() {
-                let text = if f.starts_with('=') { f.clone() } else { format!("={f}") };
-                e.set(i + 1, 1, &text)?;
-            }
-            for i in 0..a.pos.len() {
-                println!("{}", e.display(i + 1, 1));
+            for v in crate::arrays::eval_formulas(&a.pos)? {
+                println!("{v}");
             }
             Ok(())
         }

@@ -1,3 +1,4 @@
+mod arrays;
 mod ask;
 mod cli;
 mod demo;
@@ -202,6 +203,22 @@ mod tests {
             assert_eq!(body["sheet"], "Sheet1");
             let ctx = body["context"].as_str().unwrap();
             assert!(ctx.contains("active cell: A3") && ctx.contains("1\t10\n2\t20\n"), "{ctx}");
+        }
+        // Inline array constants behave like ranges, plus the MATCH/INDEX engine patch.
+        // Here (not in its own #[test]): the engine allows one instance per process.
+        {
+            let f = |s: &str| s.to_string();
+            let got = crate::arrays::eval_formulas(&[
+                f("=ROUND(IRR({-1000;300;400;500}),4)"),
+                f("=SUMPRODUCT({1,2,3},{4,5,6})"),
+                f(r#"=TEXTJOIN(",",TRUE,SORT({3;1;2}))"#),
+                f("=MATCH(25,{10,20,30},1)"),
+                f("=INDEX({10,20,30},2)"),
+                f(r#"=COUNTIF({"a","b","a"},"a")"#),
+                f(r#"=TEXTJOIN("-",TRUE,"a,{b}","c")"#),
+            ])
+            .unwrap();
+            assert_eq!(got, vec!["0.089", "32", "1,2,3", "2", "20", "2", "a,{b}-c"]);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

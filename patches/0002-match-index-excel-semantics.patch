@@ -1,0 +1,66 @@
+diff --git a/Libraries/SkSpreadSheet/source/SkFunctionSpreadSheet.cpp b/Libraries/SkSpreadSheet/source/SkFunctionSpreadSheet.cpp
+index bd3d176..886a0c8 100644
+--- a/Libraries/SkSpreadSheet/source/SkFunctionSpreadSheet.cpp
++++ b/Libraries/SkSpreadSheet/source/SkFunctionSpreadSheet.cpp
+@@ -1166,6 +1166,11 @@ namespace SkSpreadSheet {
+             StackElemToIndex(wArgRow, wRow);
+             if (wArgRange.Type() == tStackType::t_Range) {
+                 wRange=wArgRange.Range();
++                // Excel: on a single-row range the one index picks the column (sk33p patch 0003).
++                if (wRange!=nullptr && wRange->TopIndex()==wRange->IterateBottom() && wRange->IterateRight()>wRange->LeftIndex()) {
++                    wCol=wRow;
++                    wRow=1;
++                }
+             }
+         }
+         else {
+@@ -1916,38 +1921,20 @@ namespace SkSpreadSheet {
+                 }
+             }
+         } else if (wMatchTypeInt == 1) {
+-            // Greater or equal (ascending order)
+-            tIndex wSearchCol=wRange->LeftIndex();
++            // Excel: the largest value <= lookup_value in an ascending list (sk33p patch 0002).
++            // Scan along the range's long side: a single row is searched across its columns.
++            const tBool wHorizontal = wRange->TopIndex() == wRange->IterateBottom() && wRange->IterateRight() > wRange->LeftIndex();
++            const tIndex wCount = wHorizontal ? wRange->IterateRight() - wRange->LeftIndex() + 1 : wRange->IterateBottom() - wRange->TopIndex() + 1;
+             tIndex wLastMatch = 0;
+-            for(tIndex wRow=wRange->TopIndex();wRow<=wRange->IterateBottom();wRow++) {
+-                tCell* wCell=wColRowCellRange->Cell(wRow,wSearchCol);
+-                if (wCell!=nullptr) {
+-                    tVariant wCellValue = wCell->Value();
+-                    if (wCellValue >= wSearch) {
+-                        wPosition = wRow - wRange->TopIndex() + 1; // 1-based position
+-                        // Clean up arguments before returning
+-                        return(tStackElem(tVariant(wPosition)));
+-                    }
+-                    wLastMatch = wRow - wRange->TopIndex() + 1;
+-                }
+-            }
+-            // Check columns if range is horizontal
+-            tIndex wSearchRow=wRange->TopIndex();
+-            for(tIndex wCol=wRange->LeftIndex();wCol<=wRange->IterateRight();wCol++) {
+-                tCell* wCell=wColRowCellRange->Cell(wSearchRow,wCol);
+-                if (wCell!=nullptr) {
+-                    tVariant wCellValue = wCell->Value();
+-                    if (wCellValue >= wSearch) {
+-                        wPosition = wCol - wRange->LeftIndex() + 1; // 1-based position
+-                        // Clean up arguments before returning
+-                        return(tStackElem(tVariant(wPosition)));
+-                    }
+-                    wLastMatch = wCol - wRange->LeftIndex() + 1;
+-                }
++            for (tIndex wI = 0; wI < wCount; wI++) {
++                tCell* wCell = wHorizontal ? wColRowCellRange->Cell(wRange->TopIndex(), wRange->LeftIndex() + wI)
++                                           : wColRowCellRange->Cell(wRange->TopIndex() + wI, wRange->LeftIndex());
++                if (wCell == nullptr) continue;
++                tVariant wCellValue = wCell->Value();
++                if (wCellValue > wSearch) break; // ascending: nothing later can be <= lookup_value
++                wLastMatch = wI + 1;             // 1-based position
+             }
+-            // Return last position if no exact match found
+             if (wLastMatch > 0) {
+-                // Clean up arguments before returning
+                 return(tStackElem(tVariant(wLastMatch)));
+             }
+         } else if (wMatchTypeInt == -1) {
