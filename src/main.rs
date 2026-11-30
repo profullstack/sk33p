@@ -85,6 +85,7 @@ mod tests {
 
             e.add_sheet("Two").unwrap();
             assert!(e.sheets().contains(&"Two".to_string()));
+            e.set_active_sheet("Sheet1").unwrap();
 
             let (screen, _e) = crate::tui::render_for_test(e, 80, 16);
             assert!(screen.contains("sk33p"), "{screen}");
