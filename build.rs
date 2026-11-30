@@ -21,6 +21,11 @@ fn main() {
     println!("cargo:rerun-if-changed=shim");
     println!("cargo:rerun-if-changed=patches");
     println!("cargo:rerun-if-env-changed=SK33P_JOBS");
+    println!("cargo:rerun-if-env-changed=SK33P_SKIP_NATIVE");
+    // `SK33P_SKIP_NATIVE=1 cargo check` type-checks the Rust without the C++ build.
+    if env::var("SK33P_SKIP_NATIVE").is_ok() {
+        return;
+    }
 
     if !engine.join("CMakeLists.txt").exists() {
         panic!("engine/ is empty: run `git submodule update --init`");
@@ -31,7 +36,7 @@ fn main() {
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
         .unwrap_or_default();
     patches.sort();
-    for p in patches.iter().filter(|p| p.extension().map_or(false, |e| e == "patch")) {
+    for p in patches.iter().filter(|p| p.extension().is_some_and(|e| e == "patch")) {
         let applied = Command::new("git")
             .args(["apply", "--reverse", "--check"])
             .arg(p)
@@ -102,7 +107,7 @@ fn main() {
     cc.file(root.join("shim/sk33p_engine.cpp"));
     for entry in std::fs::read_dir(engine.join("SkExcel/source")).unwrap() {
         let p = entry.unwrap().path();
-        if p.extension().map_or(false, |e| e == "cpp") && p.file_name().unwrap() != "main.cpp" {
+        if p.extension().is_some_and(|e| e == "cpp") && p.file_name().unwrap() != "main.cpp" {
             cc.file(p);
         }
     }

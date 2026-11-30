@@ -1,0 +1,62 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: sk33p-linux-x86_64
+          - os: ubuntu-24.04-arm
+            asset: sk33p-linux-aarch64
+          - os: macos-14
+            asset: sk33p-macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: deps (linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q cmake zlib1g-dev
+      - name: deps (macos)
+        if: runner.os == 'macOS'
+        run: brew list cmake >/dev/null 2>&1 || brew install cmake
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.os }}-cargo-${{ hashFiles('Cargo.lock', 'engine', 'shim/**', 'patches/**', 'build.rs') }}
+      - name: test
+        run: cargo test --release -- --nocapture
+      - name: build
+        run: cargo build --release
+      - name: smoke
+        run: |
+          ./target/release/sk33p --version
+          ./target/release/sk33p eval '=SUM(1,2,3)' '=PMT(5%/12,360,-300000)' '=TEXTJOIN("-",TRUE,"a","b")'
+          ./target/release/sk33p set /tmp/smoke.xlsx A1 2 A2 '=A1^10'
+          ./target/release/sk33p cat /tmp/smoke.xlsx
+          echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./target/release/sk33p mcp | head -c 300
+      - name: release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist && cp target/release/sk33p dist/sk33p
+          tar -C dist -czf ${{ matrix.asset }}.tar.gz sk33p
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes || true
+          gh release upload "$GITHUB_REF_NAME" ${{ matrix.asset }}.tar.gz --clobber

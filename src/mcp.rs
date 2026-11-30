@@ -1,1 +1,203 @@
-pub fn serve() -> Result<(), String> { Err("todo".into()) }
+//! Minimal Model Context Protocol server on stdio (JSON-RPC 2.0, one message per line).
+//!
+//! Tools work on workbook files on disk: an agent can evaluate formulas, read a
+//! range, write cells (and save), list sheets, and convert between formats.
+use crate::engine::{cell_name, parse_range, parse_ref, Engine};
+use serde_json::{json, Value};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+const PROTOCOL: &str = "2025-06-18";
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "eval",
+            "description": "Evaluate one or more spreadsheet formulas with SkeeptoEngine (344 Excel-compatible functions). Returns one result per formula.",
+            "inputSchema": {"type": "object", "properties": {
+                "formulas": {"type": "array", "items": {"type": "string"}, "description": "e.g. [\"=PMT(5%/12,360,-300000)\", \"=SUM(1,2,3)\"]"}
+            }, "required": ["formulas"]}
+        },
+        {
+            "name": "read_range",
+            "description": "Read computed values (and optionally formulas) from a workbook file (.xlsx, .sker, .csv).",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "range": {"type": "string", "description": "A1 or A1:D20; omit for the used range"},
+                "sheet": {"type": "string"},
+                "formulas": {"type": "boolean", "description": "also return each cell's input text"}
+            }, "required": ["path"]}
+        },
+        {
+            "name": "write_cells",
+            "description": "Set cells (values or =formulas) in a workbook and save it. Creates the file when it does not exist. Returns the recomputed values.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "cells": {"type": "object", "additionalProperties": {"type": "string"}, "description": "{\"A1\": \"10\", \"B1\": \"=A1*2\"}"},
+                "sheet": {"type": "string"},
+                "out": {"type": "string", "description": "save to this path instead (format by extension)"}
+            }, "required": ["path", "cells"]}
+        },
+        {
+            "name": "list_sheets",
+            "description": "List the sheets in a workbook with their used size.",
+            "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+        },
+        {
+            "name": "convert",
+            "description": "Convert a workbook between .xlsx, .sker, .csv and .tsv.",
+            "inputSchema": {"type": "object", "properties": {
+                "input": {"type": "string"}, "output": {"type": "string"}, "sheet": {"type": "string"}
+            }, "required": ["input", "output"]}
+        }
+    ])
+}
+
+fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
+    a.get(k).and_then(Value::as_str)
+}
+
+fn open(path: &str, sheet: Option<&str>, create: bool) -> Result<Engine, String> {
+    let mut e = Engine::new()?;
+    let p = Path::new(path);
+    if p.exists() {
+        e.load(p)?;
+    } else if !create {
+        return Err(format!("{path}: no such file"));
+    }
+    if let Some(sh) = sheet {
+        if create && !e.sheets().iter().any(|x| x == sh) {
+            e.add_sheet(sh)?;
+        }
+        e.set_active_sheet(sh)?;
+    }
+    Ok(e)
+}
+
+fn call(name: &str, a: &Value) -> Result<Value, String> {
+    match name {
+        "eval" => {
+            let fs: Vec<String> = a
+                .get("formulas")
+                .and_then(Value::as_array)
+                .ok_or("formulas must be an array of strings")?
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            let mut e = Engine::new()?;
+            for (i, f) in fs.iter().enumerate() {
+                let f = if f.starts_with('=') { f.clone() } else { format!("={f}") };
+                e.set(i + 1, 1, &f)?;
+            }
+            Ok(json!(fs.iter().enumerate().map(|(i, f)| json!({"formula": f, "value": e.display(i + 1, 1)})).collect::<Vec<_>>()))
+        }
+        "read_range" => {
+            let path = s(a, "path").ok_or("path is required")?;
+            let e = open(path, s(a, "sheet"), false)?;
+            let ((r0, c0), (r1, c1)) = match s(a, "range") {
+                Some(r) => parse_range(r).ok_or(format!("bad range {r}"))?,
+                None => ((1, 1), (e.last_row().max(1), e.last_col().max(1))),
+            };
+            if (r1 - r0 + 1) * (c1 - c0 + 1) > 20_000 {
+                return Err("range too large (max 20000 cells); pass a smaller range".into());
+            }
+            let with_f = a.get("formulas").and_then(Value::as_bool).unwrap_or(false);
+            let rows: Vec<Value> = (r0..=r1)
+                .map(|r| json!((c0..=c1).map(|c| e.display(r, c)).collect::<Vec<_>>()))
+                .collect();
+            let mut out = json!({"sheet": e.active_sheet(), "range": format!("{}:{}", cell_name(r0, c0), cell_name(r1, c1)), "values": rows});
+            if with_f {
+                let f: Vec<Value> = (r0..=r1).map(|r| json!((c0..=c1).map(|c| e.input(r, c)).collect::<Vec<_>>())).collect();
+                out["inputs"] = json!(f);
+            }
+            Ok(out)
+        }
+        "write_cells" => {
+            let path = s(a, "path").ok_or("path is required")?;
+            let cells = a.get("cells").and_then(Value::as_object).ok_or("cells must be an object")?;
+            let mut e = open(path, s(a, "sheet"), true)?;
+            let mut refs = vec![];
+            for (k, v) in cells {
+                let (r, c) = parse_ref(k).ok_or(format!("bad cell reference {k}"))?;
+                let text = match v {
+                    Value::String(t) => t.clone(),
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                e.set(r, c, &text)?;
+                refs.push((k.clone(), r, c));
+            }
+            let out = s(a, "out").unwrap_or(path);
+            e.save(Path::new(out))?;
+            let values: serde_json::Map<String, Value> = refs.into_iter().map(|(k, r, c)| (k, json!(e.display(r, c)))).collect();
+            Ok(json!({"saved": out, "values": values}))
+        }
+        "list_sheets" => {
+            let path = s(a, "path").ok_or("path is required")?;
+            let mut e = open(path, None, false)?;
+            let mut out = vec![];
+            for sh in e.sheets() {
+                e.set_active_sheet(&sh)?;
+                out.push(json!({"name": sh, "rows": e.last_row(), "cols": e.last_col()}));
+            }
+            Ok(json!(out))
+        }
+        "convert" => {
+            let input = s(a, "input").ok_or("input is required")?;
+            let output = s(a, "output").ok_or("output is required")?;
+            let mut e = open(input, s(a, "sheet"), false)?;
+            e.save(Path::new(output))?;
+            Ok(json!({"written": output}))
+        }
+        _ => Err(format!("unknown tool {name}")),
+    }
+}
+
+pub fn handle(msg: &Value) -> Option<Value> {
+    let id = msg.get("id").cloned();
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let result = match method {
+        "initialize" => json!({
+            "protocolVersion": PROTOCOL,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "sk33p", "version": env!("CARGO_PKG_VERSION")},
+            "instructions": "Spreadsheet engine tools. Use eval for one-off formulas; read_range / write_cells for workbook files (.xlsx, .sker, .csv)."
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({"tools": tools()}),
+        "tools/call" => {
+            let p = msg.get("params").cloned().unwrap_or(json!({}));
+            let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = p.get("arguments").cloned().unwrap_or(json!({}));
+            match call(name, &args) {
+                Ok(v) => json!({"content": [{"type": "text", "text": v.to_string()}], "structuredContent": {"result": v}}),
+                Err(e) => json!({"content": [{"type": "text", "text": e}], "isError": true}),
+            }
+        }
+        _ => {
+            // notifications get no reply; unknown requests get method-not-found
+            return id.map(|id| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {method}")}}));
+        }
+    };
+    id.map(|id| json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+pub fn serve() -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => handle(&msg),
+            Err(e) => Some(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": e.to_string()}})),
+        };
+        if let Some(r) = reply {
+            writeln!(stdout, "{r}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}

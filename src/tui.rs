@@ -312,7 +312,7 @@ fn view(ui: &mut Container<'_>, s: Snapshot) {
                     TextOptions::new().fg(fg)
                 };
                 let shown = if string_width(v) > w && matches!(k, Kind::Number) { "#".repeat(w) } else { fit(v, w, align) };
-                surface.text(x as isize, y, &shown, &opts.ellipsis(false));
+                surface.text(x as isize, y, &shown, &TextOptions { ellipsis: Some(false), ..opts });
                 if x + w < width {
                     surface.text((x + w) as isize, y, "│", &TextOptions::new().fg(t.border));
                 }
