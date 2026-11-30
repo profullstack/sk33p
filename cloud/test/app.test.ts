@@ -3,7 +3,7 @@ import { signWebhook } from '@profullstack/coinpay-onboard'
 import { createApp, configFromEnv, callTool, DEFAULT_LIMITS, type Config } from '../src/app.ts'
 import { EXAMPLES } from '../src/page.ts'
 import { Store } from '../src/store.ts'
-import { contextCells, parseAnswer, type AiFn, type AiRequest } from '../src/ask.ts'
+import { contextCells, houseAi, parseAnswer, type AiFn, type AiRequest } from '../src/ask.ts'
 
 // SK33P_BIN must point at a built sk33p (e.g. a release binary).
 const BIN = process.env.SK33P_BIN ?? 'sk33p'
@@ -311,12 +311,33 @@ describe('ask', () => {
     expect(contextCells(CONTEXT)).toEqual({ A1: 'Item', B1: 'Cost', A2: 'Desk', B2: '100', A3: 'Lamp', B3: '50' })
   })
 
-  test('the production router can only reach c0mpute', async () => {
-    const cfg = configFromEnv({ SK33P_BIN: BIN, OPENAI_API_KEY: 'sk-not-used', ANTHROPIC_API_KEY: 'sk-ant-not-used', C0MPUTE_DISABLED: '1' })
-    expect(cfg.ai).toBeFunction()
-    // With c0mpute switched off nothing else is tried: the paid keys are never wired in.
-    await expect(cfg.ai!({ system: 's', user: 'u' })).rejects.toThrow()
+  test('house rule: c0mpute only unless a paid fallback key is configured', async () => {
+    // No paid key, or AI_PAID_FALLBACK=off: with c0mpute switched off nothing else is tried.
+    for (const env of [{ C0MPUTE_DISABLED: '1' }, { C0MPUTE_DISABLED: '1', OPENAI_API_KEY: 'sk-x', AI_PAID_FALLBACK: 'off' }]) {
+      const ai = houseAi(env)
+      await expect(ai({ system: 's', user: 'u' })).rejects.toThrow()
+    }
     const src = await Bun.file(new URL('../src/ask.ts', import.meta.url)).text()
     expect(src).not.toMatch(/from ['"](openai|@anthropic-ai\/sdk)['"]/)
+  })
+
+  test('house rule: falls back to OpenAI when c0mpute is unavailable and a key is set', async () => {
+    const calls: string[] = []
+    const answer = '{"formula":"=SUM(B2:B3)","explanation":"total"}'
+    const fakeFetch = (async (url: string) => {
+      calls.push(String(url))
+      const body = {
+        id: 'x', object: 'chat.completion', model: 'gpt-test',
+        choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+        output_text: answer, output: [{ type: 'message', content: [{ type: 'output_text', text: answer }] }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2, input_tokens: 1, output_tokens: 1 },
+      }
+      return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+    }) as unknown as typeof fetch
+    const ai = houseAi({ C0MPUTE_DISABLED: '1', OPENAI_API_KEY: 'sk-test' }, { fetch: fakeFetch })
+    const r = await ai({ system: 's', user: 'u' })
+    expect(r.provider).toBe('openai')
+    expect(r.text).toContain('=SUM(B2:B3)')
+    expect(calls.some((u) => u.includes('openai'))).toBe(true)
   })
 })
