@@ -84,12 +84,8 @@ fn call(name: &str, a: &Value) -> Result<Value, String> {
                 .iter()
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect();
-            let mut e = Engine::new()?;
-            for (i, f) in fs.iter().enumerate() {
-                let f = if f.starts_with('=') { f.clone() } else { format!("={f}") };
-                e.set(i + 1, 1, &f)?;
-            }
-            Ok(json!(fs.iter().enumerate().map(|(i, f)| json!({"formula": f, "value": e.display(i + 1, 1)})).collect::<Vec<_>>()))
+            let values = crate::arrays::eval_formulas(&fs)?;
+            Ok(json!(fs.iter().zip(values).map(|(f, v)| json!({"formula": f, "value": v})).collect::<Vec<_>>()))
         }
         "read_range" => {
             let path = s(a, "path").ok_or("path is required")?;
