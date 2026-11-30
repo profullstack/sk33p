@@ -1,0 +1,57 @@
+diff --git a/Libraries/SkRoot/include/SkUnit.hpp b/Libraries/SkRoot/include/SkUnit.hpp
+index f53374a..567ac15 100644
+--- a/Libraries/SkRoot/include/SkUnit.hpp
++++ b/Libraries/SkRoot/include/SkUnit.hpp
+@@ -24,7 +24,7 @@ namespace SkRoot {
+ 
+     struct tRecUnitFamily {
+         t_UnitFamily m_Family;
+-        tString m_Name;
++        const char* m_Name;
+     };
+ 
+     const tRecUnitFamily CstRecUnitFamily[] = {
+@@ -53,8 +53,8 @@ namespace SkRoot {
+ 
+     struct tRecUnitMoney {
+         t_UnitMoney  m_Money;
+-        tString      m_Name;
+-        tString      m_Symbol;
++        const char*      m_Name;
++        const char*      m_Symbol;
+     };
+ 
+     const tRecUnitMoney CstRecUnitMoney[] = {
+@@ -79,8 +79,8 @@ namespace SkRoot {
+ 
+     struct tRecUnitLength {
+         t_UnitLength m_Length;
+-        tString m_Name;
+-        tString m_Symbol;
++        const char* m_Name;
++        const char* m_Symbol;
+         /// Factor to meter (1 m = 1).
+         tDouble m_Rapport;
+     };
+@@ -107,8 +107,8 @@ namespace SkRoot {
+ 
+     struct tRecUnitTime {
+         t_UnitTime  m_Time;
+-        tString     m_Name;
+-        tString     m_Symbol;
++        const char*     m_Name;
++        const char*     m_Symbol;
+         tDouble     m_Rapport;
+     };
+ 
+@@ -133,8 +133,8 @@ namespace SkRoot {
+ 
+     struct tRecUnitMass {
+         t_UnitMass m_Mass;
+-        tString m_Name;
+-        tString m_Symbol;
++        const char* m_Name;
++        const char* m_Symbol;
+         /// Factor to gram (gram = 1).
+         tDouble m_Rapport;
+     };
