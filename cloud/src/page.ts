@@ -109,7 +109,7 @@ export function homePage(cfg: Config): string {
 <form id="evalf"><textarea id="formulas" spellcheck="false" aria-label="Formulas">=PMT(5%/12,360,-300000)
 =TEXTJOIN(", ",TRUE,"alpha","beta","gamma")
 =XLOOKUP(3,{1,2,3},{"one","two","three"})
-=IRR({-1000,300,400,500})
+=ROUND(FV(5%/12,120,-200),2)
 =POWER(2,10)</textarea>
 <div class="row"><button type="submit">Evaluate</button><span id="evalnote" class="note">No ^ operator in this engine: use POWER().</span></div></form>
 <table id="evalout" hidden><tbody></tbody></table>
