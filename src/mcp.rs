@@ -3,6 +3,7 @@
 //! Tools work on workbook files on disk: an agent can evaluate formulas, read a
 //! range, write cells (and save), list sheets, and convert between formats.
 use crate::engine::{cell_name, parse_range, parse_ref, Engine};
+use crate::table;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -25,7 +26,25 @@ fn tools() -> Value {
                 "path": {"type": "string"},
                 "range": {"type": "string", "description": "A1 or A1:D20; omit for the used range"},
                 "sheet": {"type": "string"},
-                "formulas": {"type": "boolean", "description": "also return each cell's input text"}
+                "formulas": {"type": "boolean", "description": "also return each cell's input text"},
+                "where": {
+                    "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}],
+                    "description": "keep only rows matching, e.g. \"C > 100\" or [\"A contains widget\", \"C >= 10\"] (ops = != > >= < <= contains; all must match). The header row stays; the result then carries `rows` (row numbers)."
+                },
+                "header": {"type": "boolean", "description": "with where: is the first row a header? (default: detected)"}
+            }, "required": ["path"]}
+        },
+        {
+            "name": "sort_range",
+            "description": "Sort the rows of a range in a workbook and save it. Numbers sort numerically, text case-insensitively, blanks last. A header row is detected and kept (or set header). Formulas move with their rows; a formula that refers to another row is refused rather than broken.",
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "range": {"type": "string", "description": "A1:D20; omit for the used range"},
+                "by": {"type": "string", "description": "a column letter, or several keys: \"B desc, C asc\" (default: the range's first column)"},
+                "desc": {"type": "boolean", "description": "descending when `by` names no direction"},
+                "header": {"type": "boolean"},
+                "sheet": {"type": "string"},
+                "out": {"type": "string", "description": "save to this path instead (format by extension)"}
             }, "required": ["path"]}
         },
         {
@@ -98,13 +117,27 @@ fn call(name: &str, a: &Value) -> Result<Value, String> {
                 return Err("range too large (max 20000 cells); pass a smaller range".into());
             }
             let with_f = a.get("formulas").and_then(Value::as_bool).unwrap_or(false);
-            let rows: Vec<Value> = (r0..=r1)
-                .map(|r| json!((c0..=c1).map(|c| e.display(r, c)).collect::<Vec<_>>()))
-                .collect();
+            let wheres: Vec<String> = match a.get("where") {
+                None | Some(Value::Null) => vec![],
+                Some(Value::String(w)) => vec![w.clone()],
+                Some(Value::Array(ws)) => ws.iter().filter_map(|w| w.as_str().map(String::from)).collect(),
+                Some(_) => return Err("where must be a string or an array of strings".into()),
+            };
+            let filtered = !wheres.is_empty();
+            let row_nums: Vec<usize> = if filtered {
+                let conds = wheres.iter().map(|w| table::parse_cond(w)).collect::<Result<Vec<_>, _>>()?;
+                table::filter_range(&e, (r0, c0, r1, c1), &conds, a.get("header").and_then(Value::as_bool))
+            } else {
+                (r0..=r1).collect()
+            };
+            let rows: Vec<Value> = row_nums.iter().map(|&r| json!((c0..=c1).map(|c| e.display(r, c)).collect::<Vec<_>>())).collect();
             let mut out = json!({"sheet": e.active_sheet(), "range": format!("{}:{}", cell_name(r0, c0), cell_name(r1, c1)), "values": rows});
             if with_f {
-                let f: Vec<Value> = (r0..=r1).map(|r| json!((c0..=c1).map(|c| e.input(r, c)).collect::<Vec<_>>())).collect();
+                let f: Vec<Value> = row_nums.iter().map(|&r| json!((c0..=c1).map(|c| e.input(r, c)).collect::<Vec<_>>())).collect();
                 out["inputs"] = json!(f);
+            }
+            if filtered {
+                out["rows"] = json!(row_nums);
             }
             Ok(out)
         }
@@ -127,6 +160,31 @@ fn call(name: &str, a: &Value) -> Result<Value, String> {
             e.save(Path::new(out))?;
             let values: serde_json::Map<String, Value> = refs.into_iter().map(|(k, r, c)| (k, json!(e.display(r, c)))).collect();
             Ok(json!({"saved": out, "values": values}))
+        }
+        "sort_range" => {
+            let path = s(a, "path").ok_or("path is required")?;
+            let mut e = open(path, s(a, "sheet"), false)?;
+            let ((r0, c0), (r1, c1)) = match s(a, "range") {
+                Some(r) => parse_range(r).ok_or(format!("bad range {r}"))?,
+                None => ((1, 1), (e.last_row().max(1), e.last_col().max(1))),
+            };
+            let by = s(a, "by").unwrap_or("").to_string();
+            let desc = a.get("desc").and_then(Value::as_bool).unwrap_or(false);
+            let lower = by.to_ascii_lowercase();
+            let spec = if desc && !by.contains(',') && !lower.contains("asc") && !lower.contains("desc") { format!("{by} desc") } else { by };
+            let (keys, _) = table::parse_sort_spec(&spec, c0)?;
+            let done = table::sort_range(&mut e, (r0, c0, r1, c1), &keys, a.get("header").and_then(Value::as_bool))?;
+            let out = s(a, "out").unwrap_or(path);
+            e.save(Path::new(out))?;
+            let values: Vec<Value> = (r0..=r1).map(|r| json!((c0..=c1).map(|c| e.display(r, c)).collect::<Vec<_>>())).collect();
+            Ok(json!({
+                "saved": out,
+                "sorted": format!("{}:{}", cell_name(done.rect.0, c0), cell_name(r1, c1)),
+                "header": done.header,
+                "by": keys.iter().map(|k| json!({"col": crate::engine::col_name(k.col), "desc": k.desc})).collect::<Vec<_>>(),
+                "range": format!("{}:{}", cell_name(r0, c0), cell_name(r1, c1)),
+                "values": values
+            }))
         }
         "list_sheets" => {
             let path = s(a, "path").ok_or("path is required")?;
@@ -157,7 +215,7 @@ pub fn handle(msg: &Value) -> Option<Value> {
             "protocolVersion": PROTOCOL,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "sk33p", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": "Spreadsheet engine tools. Use eval for one-off formulas; read_range / write_cells for workbook files (.xlsx, .sker, .csv)."
+            "instructions": "Spreadsheet engine tools. Use eval for one-off formulas; read_range (optionally filtered with where) / write_cells / sort_range for workbook files (.xlsx, .sker, .csv)."
         }),
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),

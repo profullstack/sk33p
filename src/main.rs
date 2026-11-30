@@ -4,6 +4,8 @@ mod cli;
 mod demo;
 mod engine;
 mod mcp;
+mod select;
+mod table;
 mod tui;
 
 fn main() {
@@ -28,7 +30,7 @@ fn main() {
             println!("wrote {out}: open it with `sk33p {out}`");
             Ok(())
         })(),
-        Some(cmd @ ("eval" | "get" | "set" | "cat" | "sheets" | "convert")) => cli::run(cmd, &args[1..]),
+        Some(cmd @ ("eval" | "get" | "set" | "cat" | "sort" | "sheets" | "convert")) => cli::run(cmd, &args[1..]),
         Some(path) if !path.starts_with('-') => tui::run(Some(path.into())),
         Some(other) => Err(format!("unknown option {other:?}\n\n{}", cli::USAGE)),
         None => tui::run(None),
@@ -118,6 +120,68 @@ mod tests {
         let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_range","arguments":{"path": book, "range":"A1:A2","formulas":true}}})).unwrap();
         let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("1024") && text.contains("=POWER(A1,10)"), "{text}");
+
+        // Mouse selection, sort, filter and the clipboard in the TUI.
+        {
+            let e = Engine::new().unwrap();
+            let _e = crate::tui::mouse_flow_for_test(e);
+        }
+
+        // Sort and filter without the TUI: CLI `sort` / `cat --where`, MCP `sort_range` / `read_range` `where`.
+        {
+            let book = dir.join("s.sker");
+            {
+                let mut e = Engine::new().unwrap();
+                for (r, row) in [["name", "score"], ["bo", "7"], ["Al", ""], ["cy", "10"], ["al", "2"]].iter().enumerate() {
+                    for (c, v) in row.iter().enumerate() {
+                        e.set(r + 1, c + 1, v).unwrap();
+                    }
+                }
+                e.save(&book).unwrap();
+            }
+            let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let out = dir.join("s2.sker");
+            crate::cli::run("sort", &args(&[book.to_str().unwrap(), "A1:B5", "--by", "B", "--desc", "-o", out.to_str().unwrap()])).unwrap();
+            {
+                let e = Engine::new().unwrap();
+                let mut e = e;
+                e.load(&out).unwrap();
+                let col: Vec<String> = (1..=5).map(|r| e.display(r, 1)).collect();
+                assert_eq!(col, ["name", "cy", "bo", "al", "Al"], "header kept, numbers desc, blank last");
+                e.load(&book).unwrap();
+                assert_eq!(e.display(2, 1), "bo", "-o leaves the input alone");
+                let rows = crate::table::filter_range(&e, (1, 1, 5, 2), &[crate::table::parse_cond("B>=7").unwrap()], None);
+                assert_eq!(rows, vec![1, 2, 4]);
+                let text = crate::cli::render_rows(&e, &rows, 1, 2, &[]);
+                assert!(text.contains("name") && text.contains("cy") && !text.contains("al"), "{text}");
+                assert!(text.lines().last().unwrap().trim_start().starts_with('4'), "filtered rows keep their numbers:\n{text}");
+            }
+            crate::cli::run("cat", &args(&[book.to_str().unwrap(), "A1:B5", "--where", "A contains l", "--csv"])).unwrap();
+            assert!(crate::cli::run("cat", &args(&[book.to_str().unwrap(), "--where", "B ~ 1"])).is_err());
+            // text sorts case-insensitively and stably: Al before al (input order)
+            crate::cli::run("sort", &args(&[book.to_str().unwrap(), "--by", "A"])).unwrap();
+            {
+                let mut e = Engine::new().unwrap();
+                e.load(&book).unwrap();
+                let col: Vec<String> = (1..=5).map(|r| e.display(r, 1)).collect();
+                assert_eq!(col, ["name", "Al", "al", "bo", "cy"]);
+            }
+            let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"sort_range","arguments":{"path": book, "by": "B desc"}}})).unwrap();
+            assert!(r["result"]["isError"].is_null(), "{r}");
+            let v = &r["result"]["structuredContent"]["result"];
+            assert_eq!(v["sorted"], "A2:B5");
+            assert_eq!(v["header"], true);
+            assert_eq!(v["values"][1], json!(["cy", "10"]));
+            let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"read_range","arguments":{"path": book, "where": ["B > 1", "B < 10"]}}})).unwrap();
+            let v = &r["result"]["structuredContent"]["result"];
+            assert_eq!(v["rows"], json!([1, 3, 4]), "{v}");
+            assert_eq!(v["values"], json!([["name", "score"], ["bo", "7"], ["al", "2"]]));
+            // without where, read_range is unchanged (no `rows`)
+            let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"read_range","arguments":{"path": book, "range": "A1:A2"}}})).unwrap();
+            assert!(r["result"]["structuredContent"]["result"].get("rows").is_none());
+            let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":7,"method":"tools/list"})).unwrap();
+            assert!(r.to_string().contains("sort_range"));
+        }
 
         // TUI Ask against a stand-in for the cloud endpoint.
         {
