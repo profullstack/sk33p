@@ -110,11 +110,11 @@ mod tests {
         let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
         assert!(text.contains("\"6\""), "{text}");
         let book = dir.join("m.xlsx");
-        let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_cells","arguments":{"path": book, "cells": {"A1":"2","A2":"=A1^10"}}}})).unwrap();
+        let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"write_cells","arguments":{"path": book, "cells": {"A1":"2","A2":"=POWER(A1,10)"}}}})).unwrap();
         assert!(r["result"]["isError"].is_null(), "{r}");
         let r = crate::mcp::handle(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_range","arguments":{"path": book, "range":"A1:A2","formulas":true}}})).unwrap();
         let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
-        assert!(text.contains("1024") && text.contains("=A1^10"), "{text}");
+        assert!(text.contains("1024") && text.contains("=POWER(A1,10)"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

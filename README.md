@@ -36,6 +36,13 @@ TUI keys: arrows or hjkl move, type or `=` to enter, Enter/F2 edit, Tab commit
 right, Del clear, Ctrl+Z / Ctrl+Y undo and redo, `[` `]` switch sheet, `<` `>`
 column width, `g` go to, `:w file.xlsx` save as, `:q` quit, `?` all keys.
 
+## Engine notes
+
+- The formula parser has no `^` operator: write `POWER(A1,2)`.
+- Values show unformatted unless the workbook carries a number format; dates and
+  currency formats from `.xlsx` files are applied.
+- One workbook per process: the engine keeps its state in singletons.
+
 ## Build
 
 Needs CMake 3.16+, a C++20 compiler, git, zlib, and Rust 1.75+.
