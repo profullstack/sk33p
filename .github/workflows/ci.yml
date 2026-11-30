@@ -62,7 +62,7 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then otool -L target/release/sk33p; else ldd target/release/sk33p; fi | tee /tmp/deps
           ! grep -E "libzip|pugixml" /tmp/deps
           ./target/release/sk33p eval '=SUM(1,2,3)' '=PMT(5%/12,360,-300000)' '=TEXTJOIN("-",TRUE,"a","b")'
-          ./target/release/sk33p set /tmp/smoke.xlsx A1 2 A2 '=A1^10'
+          ./target/release/sk33p set /tmp/smoke.xlsx A1 2 A2 '=POWER(A1,10)'
           ./target/release/sk33p cat /tmp/smoke.xlsx
           echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./target/release/sk33p mcp | head -c 300
       - name: release asset
