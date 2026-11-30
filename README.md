@@ -55,9 +55,8 @@ cd sk33p && cargo build --release
 `build.rs` runs the engine's own CMake superbuild (which fetches RapidJSON,
 RapidXML, pugixml and libzip), compiles the C ABI shim in `shim/`, and links it
 all statically. `patches/` holds two small engine fixes applied at build time.
-The engine is a heavy C++ compile: the build runs one job per 2 GB of available
-RAM (capped at the CPU count) so cc1plus is not OOM-killed; set `SK33P_JOBS=N`
-to override.
+The engine is a heavy C++ compile: the build runs one job per 4 GB of available
+RAM (at most 4) so cc1plus is not OOM-killed; set `SK33P_JOBS=N` to override.
 
 ## License
 

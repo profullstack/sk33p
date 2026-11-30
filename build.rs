@@ -16,7 +16,9 @@ fn run(cmd: &mut Command) {
 
 /// Cargo's NUM_JOBS is the CPU count, but an engine translation unit can take
 /// 1-2 GB in cc1plus, so 32 at once gets OOM-killed ("Terminated signal
-/// terminated program cc1plus"). Cap at one job per 2 GB of MemAvailable.
+/// terminated program cc1plus", the SIGTERM coming from earlyoom). Each job is
+/// only ~350 MB, but on a shared box other services spike, so stay well clear:
+/// one job per 4 GB of MemAvailable, at most 4.
 fn default_jobs() -> usize {
     let cpus: usize = env::var("NUM_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     let avail_kb: Option<usize> = std::fs::read_to_string("/proc/meminfo").ok().and_then(|m| {
@@ -26,8 +28,8 @@ fn default_jobs() -> usize {
             .and_then(|v| v.parse().ok())
     });
     let jobs = match avail_kb {
-        Some(kb) => cpus.min(kb / (2 * 1024 * 1024)).max(1),
-        None => cpus,
+        Some(kb) => cpus.min(4).min(kb / (4 * 1024 * 1024)).max(1),
+        None => cpus.min(4),
     };
     println!("cargo:warning=sk33p: building engine with {jobs} jobs (set SK33P_JOBS to override)");
     jobs
