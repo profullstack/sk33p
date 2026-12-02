@@ -1,5 +1,6 @@
 /** Server-rendered pages. One stylesheet, no build step, no client framework. */
 import type { Config } from './app.ts'
+import { SHEET_CSS, sheetBody } from './sheet.ts'
 
 const INSTALL = 'curl -fsSL https://raw.githubusercontent.com/profullstack/sk33p/main/install.sh | sh'
 const REPO = 'https://github.com/profullstack/sk33p'
@@ -63,7 +64,7 @@ input[type=email],input[type=text]{background:var(--panel);color:var(--fg);borde
 .keybox{background:var(--panel);border:1px solid var(--accent);border-radius:8px;padding:14px;font:15px ui-monospace,Menlo,monospace;word-break:break-all}
 .doc h2{margin-top:34px}.doc h3{margin-top:24px}.doc table{border-collapse:collapse;width:100%;display:block;overflow-x:auto}.doc td,.doc th{border:1px solid var(--line);padding:6px 10px;text-align:left}
 .site-foot{border-top:1px solid var(--line);margin-top:40px;padding:24px 0;color:var(--dim);font-size:14px}
-`
+${SHEET_CSS}`
 
 function layout(cfg: Config, o: { title: string; description: string; path: string; body: string }) {
   const url = cfg.origin + o.path
@@ -76,7 +77,7 @@ function layout(cfg: Config, o: { title: string; description: string; path: stri
 <script type="application/ld+json">${JSON.stringify({ '@context': 'https://schema.org', '@type': 'SoftwareApplication', name: 'sk33p', applicationCategory: 'BusinessApplication', operatingSystem: 'Linux, macOS', url: cfg.origin, offers: [{ '@type': 'Offer', price: '0', priceCurrency: 'USD' }, { '@type': 'Offer', price: String(cfg.proUsd), priceCurrency: 'USD' }], codeRepository: REPO })}</script>
 <script type="module" data-webmcp src="https://cdn.jsdelivr.net/npm/@profullstack/webmcp@0/src/embed.js" data-mcp="/mcp"></script>
 </head><body>
-<div class="wrap"><header class="top"><a class="brand" href="/">sk<b>33</b>p</a><nav><a href="/docs">Docs</a><a href="/#pricing">Pricing</a><a href="/key">Free key</a><a href="${REPO}">GitHub</a></nav></header>
+<div class="wrap"><header class="top"><a class="brand" href="/">sk<b>33</b>p</a><nav><a href="/sheet">Sheet</a><a href="/docs">Docs</a><a href="/#pricing">Pricing</a><a href="/key">Free key</a><a href="${REPO}">GitHub</a></nav></header>
 ${o.body}
 <footer class="site-foot">sk33p is MIT-licensed. Calculation core: <a href="https://github.com/Stephane-76/SkeeptoEngine">SkeeptoEngine</a> by Stéphane Allez (MIT). Grid on <a href="https://hqtui.com">hqtui</a>. Payments by <a href="https://coinpayportal.com">CoinPay</a>.</footer>
 </div>
@@ -191,7 +192,7 @@ export function homePage(cfg: Config): string {
   <h1>A spreadsheet for the terminal.<br><em>And an Excel engine for your agents.</em></h1>
   <p class="lede">sk33p opens, edits and saves real <b>.xlsx</b> files in your terminal, with 344 Excel-compatible functions: XLOOKUP, LET, FILTER, PMT, IRR and the rest. The app is free and open source. The hosted API and remote MCP give scripts and AI agents the same engine with nothing to install.</p>
   ${cmdBox(INSTALL)}
-  <div class="ctas"><a class="btn" href="/key">Get a free API key</a><a class="btn ghost" href="#demo">Try a formula</a><a class="btn ghost" href="/docs">Read the docs</a></div>
+  <div class="ctas"><a class="btn" href="/sheet">Open the web sheet</a><a class="btn ghost" href="/key">Get a free API key</a><a class="btn ghost" href="#demo">Try a formula</a><a class="btn ghost" href="/docs">Read the docs</a></div>
   ${TERM}
 </div>
 
@@ -250,6 +251,10 @@ box.value=j.formula+'\\n'+box.value;note.textContent=j.explanation+' = '+j.previ
 </section>
 ${COPY_JS}`
   return layout(cfg, { title: 'sk33p: a terminal spreadsheet and Excel engine API', description: 'Open and edit .xlsx in your terminal with 344 Excel-compatible functions. Free TUI and CLI; hosted API and remote MCP for agents, free tier and Pro.', path: '/', body })
+}
+
+export function sheetPage(cfg: Config): string {
+  return layout(cfg, { title: 'sk33p sheet: a spreadsheet in your browser', description: 'Edit a spreadsheet in the browser on the sk33p engine: 344 Excel-compatible functions, open and download .xlsx and .csv, Ask AI for formulas.', path: '/sheet', body: sheetBody(cfg) })
 }
 
 export function keyPage(cfg: Config, o: { key?: string; error?: string; email?: string }): string {
