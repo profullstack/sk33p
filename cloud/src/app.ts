@@ -33,7 +33,7 @@ export type Config = {
 }
 
 export const DEFAULT_LIMITS: Record<Plan, Limits> = {
-  anon: { calls: 10, maxBytes: 512 * 1024 },
+  anon: { calls: 50, maxBytes: 512 * 1024 },
   free: { calls: 100, maxBytes: 2 * 1024 * 1024 },
   pro: { calls: 10_000, maxBytes: 25 * 1024 * 1024 },
 }

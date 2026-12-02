@@ -98,7 +98,7 @@ explanation and preview (with FILE it sends the same context).
 | Variable | Default | |
 |---|---|---|
 | `SK33P_API` | `https://sk33p.pwa.pit.world` | API base |
-| `SK33P_KEY` | `~/.config/sk33p/key` if present | API key; without one the anonymous quota (10 calls a day) applies |
+| `SK33P_KEY` | `~/.config/sk33p/key` if present | API key; without one the anonymous quota (50 calls a day) applies |
 
 Each ask is one call against your API plan. Get a free key at
 https://sk33p.pwa.pit.world/key and save it: `mkdir -p ~/.config/sk33p && echo sk33p_... > ~/.config/sk33p/key`.
