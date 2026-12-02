@@ -35,13 +35,13 @@ function setup(over: Partial<Config> = {}) {
 
 describe('engine API', () => {
   test('eval works without a key and reports remaining calls', async () => {
-    const { json } = setup()
+    const { json, cfg } = setup()
     const r = await json('/api/v1/eval', { formulas: ['=SUM(1,2,3)', '=PMT(5%/12,360,-300000)', 'POWER(2,10)'] })
     expect(r.status).toBe(200)
     expect(r.headers.get('x-sk33p-plan')).toBe('anon')
     const j: any = await r.json()
     expect(j.results.map((x: any) => x.value)).toEqual(['6', '1610.46486903642', '1024'])
-    expect(r.headers.get('x-sk33p-remaining')).toBe('9')
+    expect(r.headers.get('x-sk33p-remaining')).toBe(String(cfg.limits.anon.calls - 1))
   })
 
   test('anonymous quota answers 402 with the next step', async () => {
@@ -265,11 +265,11 @@ describe('ask', () => {
 
   test('no key uses the anonymous quota; a key uses its plan', async () => {
     const { ai } = fakeAi('{"formula": "=1+1", "explanation": "two"}')
-    const { json, req } = setup({ ai })
+    const { json, req, cfg } = setup({ ai })
     const anon = await json('/api/v1/ask', { question: 'one plus one' })
     expect(anon.status).toBe(200)
     expect(anon.headers.get('x-sk33p-plan')).toBe('anon')
-    expect(anon.headers.get('x-sk33p-remaining')).toBe('9')
+    expect(anon.headers.get('x-sk33p-remaining')).toBe(String(cfg.limits.anon.calls - 1))
     const { key } = (await (await json('/api/v1/keys', { email: 'asker@example.com' })).json()) as any
     const keyed = await json('/api/v1/ask', { question: 'one plus one' }, { key })
     expect(keyed.headers.get('x-sk33p-plan')).toBe('free')
