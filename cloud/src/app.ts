@@ -14,7 +14,7 @@ import { descriptorResponse } from '@profullstack/footer'
 import { runTool, safeName, withExt, ToolError, FORMATS, type FileIn } from './engine.ts'
 import { Store, type Key, type Plan } from './store.ts'
 import { ask, houseAi, type AiFn } from './ask.ts'
-import { docsMarkdown, docsPage, homePage, keyPage, llmsTxt, messagePage, upgradePage } from './page.ts'
+import { docsMarkdown, docsPage, homePage, sheetPage, keyPage, llmsTxt, messagePage, upgradePage } from './page.ts'
 
 export type Limits = { calls: number; maxBytes: number }
 export type Config = {
@@ -245,6 +245,7 @@ export function createApp(store: Store, cfg: Config) {
 
   // ---- pages
   app.get('/', (c) => c.html(homePage(cfg)))
+  app.get('/sheet', (c) => c.html(sheetPage(cfg)))
   app.get('/docs', (c) => c.html(docsPage(cfg)))
   app.get('/docs.md', (c) => c.text(docsMarkdown(cfg), 200, { 'content-type': 'text/markdown; charset=utf-8' }))
   app.get('/llms.txt', (c) => c.text(llmsTxt(cfg)))
@@ -270,7 +271,7 @@ export function createApp(store: Store, cfg: Config) {
   })
   app.get('/robots.txt', (c) => c.text(`User-agent: *\nAllow: /\nSitemap: ${cfg.origin}/sitemap.xml\n`))
   app.get('/sitemap.xml', (c) =>
-    c.body(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${['/', '/docs', '/key', '/upgrade'].map((p) => `<url><loc>${cfg.origin}${p}</loc></url>`).join('')}</urlset>`, 200, { 'content-type': 'application/xml' }),
+    c.body(`<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${['/', '/sheet', '/docs', '/key', '/upgrade'].map((p) => `<url><loc>${cfg.origin}${p}</loc></url>`).join('')}</urlset>`, 200, { 'content-type': 'application/xml' }),
   )
   app.get('/.well-known/openwebring.json', () => descriptorResponse({ site: `${cfg.origin}/`, name: 'sk33p' }))
 
