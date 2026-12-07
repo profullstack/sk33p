@@ -170,6 +170,7 @@ fn chunk_aad(stream: &[u8], commit: &[u8], i: u64, last: bool) -> Vec<u8> {
 }
 
 /// What to seal: the object's identity on the network and its keys.
+#[derive(Clone)]
 pub struct Object {
     /// ed25519 seed of the per-object key. Keeping it lets sk33p publish a
     /// newer version of the same object (an update or an empty replacement).

@@ -9,7 +9,12 @@
 //!   `POST https://c0mpute.com/api/oauth/register` (RFC 7591, public client).
 //! * `sk33p login --token c0k_...` stores an existing c0mpute API key instead
 //!   (headless machines, CI).
-//! * The token lives in `~/.config/sk33p/c0mpute.json`, mode 0600.
+//! * The token lives in the OS keychain when there is one (macOS Keychain,
+//!   or the Secret Service through `secret-tool`; see `keychain.rs`), else in
+//!   `~/.config/sk33p/c0mpute.json`, mode 0600. That file always holds the
+//!   non-secret rest (which store has the token, where the index lives).
+//! * c0mpute's OAuth tokens do not expire and there is no refresh grant: a
+//!   token works until `sk33p logout` or the person revokes it at c0mpute.com.
 //! * Storage: `GET /api/v1/storage/identity`, `POST /api/v1/storage/uploads`
 //!   (a ticket), then the ingest gateway's `PUT /storage/v1/sealed/<site>`
 //!   and `POST .../finish`; reads are open: `GET <gateway>/s/<site>/o`.
@@ -18,6 +23,8 @@ use sha2::Digest;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+pub use crate::keychain::Keychain;
 
 pub const DEFAULT_BASE: &str = "https://c0mpute.com";
 pub const DEFAULT_GATEWAY: &str = "https://gateway.c0mpute.com";
@@ -33,6 +40,8 @@ pub struct Ctx {
     pub base: String,
     pub gateway: String,
     pub config: PathBuf,
+    /// The OS keychain to keep the token in; None keeps it in `config`.
+    pub keychain: Option<Keychain>,
 }
 
 impl Ctx {
@@ -52,6 +61,7 @@ impl Ctx {
             base: env("SK33P_C0MPUTE_URL").unwrap_or_else(|| DEFAULT_BASE.into()),
             gateway: env("SK33P_C0MPUTE_GATEWAY").unwrap_or_else(|| DEFAULT_GATEWAY.into()),
             config: dir.join("c0mpute.json"),
+            keychain: Keychain::system(),
         })
     }
 
@@ -82,13 +92,32 @@ impl Ctx {
         std::fs::rename(&tmp, &self.config).map_err(|e| format!("{}: {e}", self.config.display()))
     }
 
+    /// This sign-in's name in the keychain: one per config file, so two
+    /// config directories never share (or clobber) a token.
+    pub fn keychain_account(&self) -> String {
+        crate::sealed::hex(&sha2::Sha256::digest(self.config.to_string_lossy().as_bytes())[..16])
+    }
+
+    /// The token of a loaded config: from the keychain when it was put there.
+    fn stored_token(&self, cfg: &Value) -> Option<String> {
+        if cfg["token_store"] == "keychain" {
+            return self.keychain.as_ref().and_then(|k| k.get(&self.keychain_account()));
+        }
+        cfg["access_token"].as_str().map(String::from)
+    }
+
     pub fn token(&self) -> Result<String, String> {
         if let Ok(t) = std::env::var("SK33P_C0MPUTE_TOKEN") {
             if !t.trim().is_empty() {
                 return Ok(t.trim().to_string());
             }
         }
-        self.load()?["access_token"].as_str().map(String::from).ok_or_else(|| "not signed in to c0mpute: run `sk33p login`".to_string())
+        let cfg = self.load()?;
+        match self.stored_token(&cfg) {
+            Some(t) => Ok(t),
+            None if cfg["token_store"] == "keychain" => Err("the c0mpute sign-in is in the system keychain, which did not give it back (locked, or not available in this session): unlock it, or run `sk33p login` again".into()),
+            None => Err("not signed in to c0mpute: run `sk33p login`".to_string()),
+        }
     }
 }
 
@@ -118,17 +147,23 @@ fn answer(r: Result<ureq::Response, ureq::Error>, what: &str) -> Result<Value, S
                 .unwrap_or_else(|| t.chars().take(200).collect());
             let code_name = v["error"]["code"].as_str().unwrap_or("");
             if code == 401 {
-                return Err(format!("{what}: c0mpute refused the sign-in ({msg}); run `sk33p login` again"));
+                return Err(format!("{what}: c0mpute refused the sign-in (the token was revoked or is not valid: {msg}). Run `sk33p login` again"));
             }
-            if code_name == "not_linked" {
-                return Err(format!(
+            match code_name {
+                "not_linked" => Err(format!(
                     "{what}: this c0mpute account has no storage identity yet. Once, on a computer with the c0mpute CLI: \
                      `c0mpute storage key init` then `c0mpute storage key link` (see c0mpute.com docs: private storage)"
-                ));
+                )),
+                "quota_exceeded" => Err(format!(
+                    "{what}: the free c0mpute storage limit is reached ({msg}). Nothing was uploaded. Free accounts get 20 GiB of uploads \
+                     per 24 hours and 200 GiB in all; the daily limit frees up within a day"
+                )),
+                "rate_limited" => Err(format!("{what}: too many uploads this hour ({msg}). Nothing was uploaded; free accounts get 60 an hour, try again later")),
+                "too_large" => Err(format!("{what}: too large for c0mpute ({msg})")),
+                _ => Err(format!("{what}: HTTP {code}: {msg}")),
             }
-            Err(format!("{what}: HTTP {code}: {msg}"))
         }
-        Err(ureq::Error::Transport(t)) => Err(format!("{what}: {t}")),
+        Err(ureq::Error::Transport(t)) => Err(format!("{what}: cannot reach c0mpute ({t}). Check the network connection and try again; nothing was changed")),
     }
 }
 
@@ -149,6 +184,12 @@ impl Client {
     pub fn new(ctx: Ctx) -> Result<Client, String> {
         let token = ctx.token()?;
         Ok(Client { ctx, token, http: agent() })
+    }
+
+    /// A client for a token that is not stored (yet): `login --token` checks
+    /// a key with this before keeping it.
+    pub fn with_token(ctx: Ctx, token: &str) -> Client {
+        Client { ctx, token: token.to_string(), http: agent() }
     }
 
     fn auth(&self) -> String {
@@ -299,8 +340,9 @@ fn enc(s: &str) -> String {
 
 /// Browser sign-in: listen on 127.0.0.1, hand `open` the authorize URL (it
 /// opens a browser or prints it), wait for the redirect, swap the code for a
-/// token and save it. Returns the scope c0mpute granted.
-pub fn login(ctx: &Ctx, open: impl FnOnce(&str)) -> Result<String, String> {
+/// token and save it. Returns the scope c0mpute granted and where the token
+/// was put.
+pub fn login(ctx: &Ctx, open: impl FnOnce(&str)) -> Result<(String, String), String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("loopback listener: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
@@ -375,36 +417,63 @@ pub fn login(ctx: &Ctx, open: impl FnOnce(&str)) -> Result<String, String> {
     )?;
     let token = v["access_token"].as_str().ok_or("c0mpute token: no access_token")?;
     let scope = v["scope"].as_str().unwrap_or(SCOPE).to_string();
-    save_token(ctx, token, &scope, "oauth")?;
-    Ok(scope)
+    let place = save_token(ctx, token, &scope, "oauth")?;
+    Ok((scope, place))
 }
 
-pub fn save_token(ctx: &Ctx, token: &str, scope: &str, kind: &str) -> Result<(), String> {
+/// Keep the token: in the OS keychain when it takes it, else in the 0600
+/// config file. Returns where it went, for the person.
+pub fn save_token(ctx: &Ctx, token: &str, scope: &str, kind: &str) -> Result<String, String> {
     let mut cfg = ctx.load()?;
     cfg["base"] = json!(ctx.base);
-    cfg["access_token"] = json!(token);
     cfg["scope"] = json!(scope);
     cfg["kind"] = json!(kind);
-    ctx.save(&cfg)
+    let acct = ctx.keychain_account();
+    let place = match ctx.keychain.as_ref().filter(|k| k.set(&acct, token)) {
+        Some(k) => {
+            if let Some(o) = cfg.as_object_mut() {
+                o.remove("access_token");
+            }
+            cfg["token_store"] = json!("keychain");
+            k.label().to_string()
+        }
+        None => {
+            cfg["access_token"] = json!(token);
+            cfg["token_store"] = json!("file");
+            format!("{} (mode 0600)", ctx.config.display())
+        }
+    };
+    ctx.save(&cfg)?;
+    Ok(place)
 }
 
 /// Forget the sign-in; an OAuth token is also revoked at c0mpute.com.
-pub fn logout(ctx: &Ctx) -> Result<bool, String> {
+/// Ok(None): nobody was signed in. Ok(Some(revoked)): signed out, and whether
+/// c0mpute confirmed the revocation (always false for a pasted API key, which
+/// is the person's own key and stays valid).
+pub fn logout(ctx: &Ctx) -> Result<Option<bool>, String> {
     let mut cfg = ctx.load()?;
-    let Some(token) = cfg["access_token"].as_str().map(String::from) else {
-        return Ok(false);
-    };
-    if cfg["kind"] == "oauth" {
-        // RFC 7009: 200 whether or not it existed. Offline is fine: forget it anyway.
-        let _ = agent().post(&format!("{}/api/oauth/revoke", ctx.base)).send_form(&[("token", &token)]);
+    let token = ctx.stored_token(&cfg);
+    if token.is_none() && cfg["token_store"] != "keychain" {
+        return Ok(None);
+    }
+    let mut revoked = false;
+    if let (Some(token), true) = (&token, cfg["kind"] == "oauth") {
+        // RFC 7009: 200 whether or not it existed. Offline: forget it anyway.
+        revoked = agent().post(&format!("{}/api/oauth/revoke", ctx.base)).send_form(&[("token", token)]).is_ok();
+    }
+    if cfg["token_store"] == "keychain" {
+        if let Some(k) = &ctx.keychain {
+            k.delete(&ctx.keychain_account());
+        }
     }
     if let Some(o) = cfg.as_object_mut() {
-        o.remove("access_token");
-        o.remove("scope");
-        o.remove("kind");
+        for k in ["access_token", "scope", "kind", "token_store"] {
+            o.remove(k);
+        }
     }
     ctx.save(&cfg)?;
-    Ok(true)
+    Ok(Some(revoked))
 }
 
 #[cfg(test)]
