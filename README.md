@@ -120,9 +120,30 @@ sk33p backup --rm budget.xlsx
 sk33p logout                     # revokes the OAuth token and forgets it
 ```
 
-- **Key**: a passphrase typed at the prompt, `--keyfile PATH` (created with 32 random
-  bytes when missing), `$SK33P_BACKUP_KEYFILE` or `$SK33P_PASSPHRASE`. It never leaves
-  the machine. There is no recovery: lose it and the backups are gone.
+- **Sign-in**: `sk33p login` keeps the c0mpute token in the OS keychain when there is
+  one (the macOS Keychain, or the Secret Service through `secret-tool` on Linux), else
+  in `~/.config/sk33p/c0mpute.json` with mode 0600. `$SK33P_NO_KEYCHAIN=1` forces the
+  file. c0mpute's tokens do not expire; `sk33p logout` revokes a browser sign-in at
+  c0mpute and forgets it (a pasted `c0k_` key is only forgotten: it is your own key).
+- **Key**: a passphrase typed at the prompt (never echoed; typed twice for the first
+  backup), `--passphrase-stdin` (first line of standard input), `$SK33P_PASSPHRASE`,
+  `--keyfile PATH` (created with 32 random bytes when missing) or
+  `$SK33P_BACKUP_KEYFILE`. It never leaves the machine and is never written anywhere.
+  There is no recovery: lose it and the backups are gone.
+- **Wrong passphrase**: each passphrase or keyfile has its own set of backups, found by
+  an address derived from it. On a machine that has backed up before, a different one
+  is refused ("wrong passphrase or keyfile") and nothing is uploaded; `--new-key`
+  starts a second set on purpose. On a new machine a mistyped passphrase finds no
+  backups, and sk33p says so.
+- **Same name again**: `sk33p backup` under a name that exists replaces that backup
+  (one version per name). Keep history by giving each a name: `--name "budget 2026-12"`.
+- **Scripts and CI**: `sk33p login --token c0k_...` (or `$SK33P_C0MPUTE_TOKEN`), then
+  `echo "$PASS" | sk33p backup budget.xlsx --passphrase-stdin`. Every command exits
+  non-zero with one line on stderr when it fails: no network, a revoked sign-in
+  ("run `sk33p login` again"), a limit reached.
+- **Restore and remove**: `restore` checks every byte (a changed or damaged backup is
+  refused, never written out) and will not write over a file without `--force`.
+  `backup --rm` takes the backup's name or the path of the file it was made from.
 - **Quantum-safe**: 256-bit symmetric encryption (XChaCha20-Poly1305) with an Argon2id
   key. The passphrase goes through Argon2id (64 MiB, 3 passes, random salt) to a 256-bit
   key that wraps a fresh random 256-bit key per file. No public-key step, so a quantum
@@ -137,8 +158,13 @@ sk33p logout                     # revokes the OAuth token and forgets it
   ciphertext. Names, sizes and dates live in an encrypted index object whose address is
   derived from your key and account, so another machine with the same login and key
   finds everything. c0mpute sees ciphertext, padded sizes and upload times.
-- **Limits**: 100 MB per backup (sk33p). c0mpute's free app-upload limits per account:
-  4 GiB per upload, 20 GiB a day, 200 GiB in all, 60 uploads an hour.
+- **Limits**: 100 MiB per backup (sk33p encrypts a workbook in memory). c0mpute's free
+  app-upload limits per account: 20 GiB a day, 200 GiB in all, 60 uploads an hour.
+  At a limit the command stops with the limit in words and uploads nothing; there is
+  no paid tier to buy.
+- **Right after a change**: c0mpute's gateways catch up with a new backup list within
+  seconds. sk33p remembers the newest list it saved and waits (up to ~15 s) for the
+  network to have it; if it still gets an older one, it changes nothing and says so.
 - **Once per c0mpute account**: link a storage identity with the c0mpute CLI,
   `c0mpute storage key init` then `c0mpute storage key link`.
 - **MCP**: `sk33p mcp` adds `backup`, `list_backups` and `restore` (key from the

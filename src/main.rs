@@ -5,6 +5,7 @@ mod c0mpute;
 mod cli;
 mod demo;
 mod engine;
+mod keychain;
 mod mcp;
 mod sealed;
 mod select;

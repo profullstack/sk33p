@@ -76,6 +76,9 @@ pub struct Index {
     seq: u64,
     obj: Object,
     pub found: bool,
+    /// The network answered with an older list than this machine last
+    /// published (a gateway that has not caught up yet).
+    pub stale: bool,
 }
 
 impl Index {
@@ -104,29 +107,59 @@ pub struct Session {
     client: Client,
     identity: String,
     recipient: [u8; 32],
+    /// First wait before re-reading a list the network served stale; each
+    /// further try waits this much longer (five tries).
+    pub stale_wait: std::time::Duration,
 }
+
+const STALE_TRIES: u32 = 5;
 
 impl Session {
     pub fn open(ctx: &Ctx) -> Result<Session, String> {
-        let client = Client::new(ctx.clone())?;
+        Session::with_client(Client::new(ctx.clone())?)
+    }
+
+    pub fn with_client(client: Client) -> Result<Session, String> {
         let identity = client.identity()?;
         let recipient = sealed::parse_identity(&identity)?;
-        Ok(Session { client, identity, recipient })
+        Ok(Session { client, identity, recipient, stale_wait: std::time::Duration::from_secs(1) })
     }
 
     fn ctx(&self) -> &Ctx {
         &self.client.ctx
     }
 
+    /// The list of backups as the network has it. Gateways catch up with a
+    /// new version at their own pace, so a read right after a write can
+    /// return the version before: this machine remembers the newest version
+    /// it published and re-reads (for up to ~15 s) until the network is at
+    /// least that new. Still older after that: `stale` is set, and nothing
+    /// may be written on top of it.
     pub fn index(&self, secret: &Secret) -> Result<Index, String> {
         let obj = index_object(secret, &self.identity)?;
         let site = obj.site_id();
-        let Some(blob) = c0mpute::fetch(&self.ctx().gateway, &site)? else {
-            return Ok(Index { files: vec![], seq: 0, obj, found: false });
+        let cfg = self.ctx().load()?;
+        let known_seq = if cfg["index"][&self.identity].as_str() == Some(site.as_str()) { cfg["index_seq"][&self.identity].as_u64().unwrap_or(0) } else { 0 };
+        let mut tries = 0;
+        loop {
+            let mut idx = self.read_index(secret, &obj, &site)?;
+            idx.stale = idx.seq < known_seq;
+            if !idx.stale || tries >= STALE_TRIES {
+                return Ok(idx);
+            }
+            tries += 1;
+            std::thread::sleep(self.stale_wait * tries);
+        }
+    }
+
+    fn read_index(&self, secret: &Secret, obj: &Object, site: &str) -> Result<Index, String> {
+        let none = || Index { files: vec![], seq: 0, obj: obj.clone(), found: false, stale: false };
+        let Some(blob) = c0mpute::fetch(&self.ctx().gateway, site)? else {
+            return Ok(none());
         };
-        let inner = sealed::open(&blob, &obj.dek, Some(&site))?;
+        let inner = sealed::open(&blob, &obj.dek, Some(site))?;
         if inner.is_empty() {
-            return Ok(Index { files: vec![], seq: 0, obj, found: false });
+            return Ok(none());
         }
         let plain = vault::decrypt(&inner, secret)?;
         let v: Value = serde_json::from_slice(&plain).map_err(|e| format!("backup index: {e}"))?;
@@ -134,7 +167,30 @@ impl Session {
             return Err("backup index is from a newer sk33p; upgrade".into());
         }
         let files = v["files"].as_array().ok_or("backup index: no files")?.iter().map(Entry::from_json).collect::<Result<_, _>>()?;
-        Ok(Index { files, seq: v["seq"].as_u64().unwrap_or(0), obj, found: true })
+        Ok(Index { files, seq: v["seq"].as_u64().unwrap_or(0), obj: obj.clone(), found: true, stale: false })
+    }
+
+    /// Is this the key this machine backed up with before? (Only a machine
+    /// that has backed up can tell; anywhere else a wrong passphrase simply
+    /// finds no backups, because the list's address comes from the key.)
+    fn other_key_used_here(&self, idx: &Index) -> Result<bool, String> {
+        Ok(self.ctx().load()?["index"][&self.identity].as_str().is_some_and(|k| k != idx.obj.site_id()))
+    }
+
+    /// For commands that need an existing backup: say why there is none.
+    fn nothing_here(&self, idx: &Index, name: &str) -> Result<String, String> {
+        Ok(if self.other_key_used_here(idx)? {
+            WRONG_KEY.to_string()
+        } else {
+            format!("no backup named {name:?}: there are no backups under this passphrase or keyfile (each passphrase has its own set; a mistyped one finds nothing)")
+        })
+    }
+
+    fn refuse_stale(idx: &Index) -> Result<(), String> {
+        if idx.stale {
+            return Err("c0mpute is still handing out an older copy of your backup list than this machine last saved. Nothing was changed; try again in a minute".into());
+        }
+        Ok(())
     }
 
     /// Compare the index address with the one this machine used before, so a
@@ -143,9 +199,7 @@ impl Session {
         let cfg = self.ctx().load()?;
         let known = cfg["index"][&self.identity].as_str();
         if !idx.found && !allow_new && known.is_some_and(|k| k != idx.obj.site_id()) {
-            return Err("this passphrase or keyfile is not the one this machine backed up with before (that set is under a different key). \
-                        Use the same one, or pass --new-key to start a separate set."
-                .into());
+            return Err(format!("{WRONG_KEY} Nothing was uploaded. To start a separate set under this one on purpose, pass --new-key."));
         }
         Ok(())
     }
@@ -156,6 +210,10 @@ impl Session {
             cfg["index"] = json!({});
         }
         cfg["index"][&self.identity] = json!(idx.obj.site_id());
+        if !cfg["index_seq"].is_object() {
+            cfg["index_seq"] = json!({});
+        }
+        cfg["index_seq"][&self.identity] = json!(idx.seq);
         self.ctx().save(&cfg)
     }
 
@@ -175,6 +233,7 @@ impl Session {
         self.client.complete(&up, &root, &ids)?;
         idx.seq = seq;
         idx.found = true;
+        idx.stale = false;
         self.remember(idx)
     }
 
@@ -187,6 +246,7 @@ impl Session {
             return Err(format!("{name}: {} MiB is over the {} MiB free backup limit", bytes.len() >> 20, MAX_BACKUP_BYTES >> 20));
         }
         let mut idx = self.index(secret)?;
+        Self::refuse_stale(&idx)?;
         self.check_known(&idx, allow_new)?;
         if !idx.found {
             confirm_new()?;
@@ -221,18 +281,20 @@ impl Session {
 
     pub fn list(&self, secret: &Secret) -> Result<Vec<Entry>, String> {
         let idx = self.index(secret)?;
-        if !idx.found {
-            let cfg = self.ctx().load()?;
-            if cfg["index"][&self.identity].as_str().is_some_and(|k| k != idx.obj.site_id()) {
-                return Err("no backups under this passphrase or keyfile (this machine used a different one before)".into());
-            }
+        if !idx.found && self.other_key_used_here(&idx)? {
+            return Err(WRONG_KEY.into());
         }
+        Self::warn_stale(&idx);
         Ok(idx.files)
     }
 
     /// The decrypted bytes of backup `name`.
     pub fn restore(&self, secret: &Secret, name: &str) -> Result<(Entry, Zeroizing<Vec<u8>>), String> {
         let idx = self.index(secret)?;
+        if !idx.found {
+            return Err(self.nothing_here(&idx, name)?);
+        }
+        Self::warn_stale(&idx);
         let e = idx.files.into_iter().find(|e| e.name == name).ok_or_else(|| format!("no backup named {name:?} (see `sk33p backups`)"))?;
         let blob = c0mpute::fetch(&self.ctx().gateway, &e.site_id)?.ok_or_else(|| format!("{name}: the network has no copy of this backup right now"))?;
         let inner = sealed::open(&blob, &e.dek, Some(&e.site_id))?;
@@ -242,9 +304,21 @@ impl Session {
 
     /// Drop backup `name` from the index and replace its object on the
     /// network with an empty one, so holders stop keeping the ciphertext.
+    /// `name` is a backup's name, or the path of the file it was made from
+    /// (`backup --rm ./work/budget.xlsx` removes `budget.xlsx`).
     pub fn remove(&self, secret: &Secret, name: &str) -> Result<Entry, String> {
         let mut idx = self.index(secret)?;
-        let i = idx.files.iter().position(|e| e.name == name).ok_or_else(|| format!("no backup named {name:?}"))?;
+        if !idx.found {
+            return Err(self.nothing_here(&idx, name)?);
+        }
+        Self::refuse_stale(&idx)?;
+        let base = default_out(name).to_string_lossy().into_owned();
+        let i = idx
+            .files
+            .iter()
+            .position(|e| e.name == name)
+            .or_else(|| idx.files.iter().position(|e| e.name == base))
+            .ok_or_else(|| format!("no backup named {name:?} (see `sk33p backups`)"))?;
         let e = idx.files.remove(i);
         let mut obj = e.object();
         obj.dek = Object::fresh().dek;
@@ -253,6 +327,16 @@ impl Session {
         Ok(e)
     }
 }
+
+impl Session {
+    fn warn_stale(idx: &Index) {
+        if idx.stale {
+            eprintln!("note: c0mpute is still handing out an older copy of your backup list; the newest changes may be missing for a minute");
+        }
+    }
+}
+
+const WRONG_KEY: &str = "wrong passphrase or keyfile: this machine's backups are under a different one (no backups exist under the one given).";
 
 fn check_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() || name.len() > MAX_NAME || name.chars().any(|c| c.is_control()) {
@@ -334,7 +418,19 @@ pub fn secret_from_env(keyfile: Option<&str>, create: bool) -> Result<Option<Sec
 }
 
 fn prompt(msg: &str) -> Result<String, String> {
-    rpassword::prompt_password(msg).map_err(|e| format!("cannot read a passphrase here ({e}): use --keyfile or $SK33P_PASSPHRASE"))
+    rpassword::prompt_password(msg).map_err(|e| format!("cannot ask for a passphrase here ({e}): use --passphrase-stdin, $SK33P_PASSPHRASE or --keyfile"))
+}
+
+/// The passphrase for scripts: the first line of `input` (stdin), without
+/// its line ending. It is never echoed and never written anywhere.
+pub fn passphrase_from(mut input: impl std::io::BufRead) -> Result<Secret, String> {
+    let mut line = Zeroizing::new(String::new());
+    input.read_line(&mut line).map_err(|e| format!("--passphrase-stdin: {e}"))?;
+    let p = line.trim_end_matches(['\n', '\r']);
+    if p.is_empty() {
+        return Err("--passphrase-stdin: no passphrase on standard input".into());
+    }
+    Ok(Secret::passphrase(p.to_string()))
 }
 
 // ── CLI ─────────────────────────────────────────────────────────────────────
@@ -360,7 +456,7 @@ fn flags(args: &[String]) -> Result<Flags, String> {
             "--keyfile" | "-k" => f.keyfile = Some(val("a path")?),
             "--token" => f.token = Some(val("a c0mpute API key")?),
             "--rm" => f.rm = Some(val("a backup name")?),
-            "--force" | "--new-key" | "--json" | "--no-browser" => f.bools.push(a.clone()),
+            "--force" | "--new-key" | "--json" | "--no-browser" | "--passphrase-stdin" => f.bools.push(a.clone()),
             x if x.starts_with('-') && x.len() > 1 => return Err(format!("unknown option {x}")),
             _ => f.pos.push(a.clone()),
         }
@@ -372,30 +468,21 @@ impl Flags {
     fn has(&self, f: &str) -> bool {
         self.bools.iter().any(|b| b == f)
     }
-    fn secret(&self, create: bool) -> Result<Secret, String> {
+    /// The backup key, and whether it was typed at a prompt (only then is
+    /// a new set confirmed by typing it again). Order: --keyfile,
+    /// --passphrase-stdin, $SK33P_BACKUP_KEYFILE, $SK33P_PASSPHRASE, prompt.
+    fn secret(&self, create: bool) -> Result<(Secret, bool), String> {
+        if self.keyfile.is_none() && self.has("--passphrase-stdin") {
+            return Ok((passphrase_from(std::io::stdin().lock())?, false));
+        }
         if let Some(s) = secret_from_env(self.keyfile.as_deref(), create)? {
-            return Ok(s);
+            return Ok((s, false));
         }
         let p = prompt("backup passphrase: ")?;
         if p.is_empty() {
             return Err("empty passphrase".into());
         }
-        Ok(Secret::passphrase(p))
-    }
-}
-
-/// The re-type check before a new set starts with a prompted passphrase.
-fn confirm_for(f: &Flags) -> impl Fn() -> Result<(), String> + '_ {
-    move || {
-        let interactive = f.keyfile.is_none()
-            && std::env::var("SK33P_BACKUP_KEYFILE").map(|s| s.is_empty()).unwrap_or(true)
-            && std::env::var("SK33P_PASSPHRASE").map(|s| s.is_empty()).unwrap_or(true);
-        if !interactive {
-            return Ok(());
-        }
-        eprintln!("No backups yet under this passphrase. It encrypts every backup on this machine;");
-        eprintln!("sk33p and c0mpute never see it and cannot recover it. Lose it and the backups are gone.");
-        Ok(())
+        Ok((Secret::passphrase(p), true))
     }
 }
 
@@ -405,13 +492,29 @@ pub fn cmd(which: &str, args: &[String]) -> Result<(), String> {
     match which {
         "login" => {
             if let Some(t) = f.token.clone().or_else(|| f.pos.first().cloned()) {
-                c0mpute::save_token(&ctx, t.trim(), c0mpute::SCOPE, "key")?;
-                let s = Session::open(&ctx)?;
-                println!("signed in to c0mpute with an API key; storage identity {}", s.identity);
+                let t = t.trim();
+                if !t.starts_with("c0k_") {
+                    return Err("that is not a c0mpute API key (they start with c0k_): make one at c0mpute.com (chat, keys) or with `c0mpute chat login`".into());
+                }
+                // Check it before keeping it: a mistyped key should not be stored.
+                let checked = Session::with_client(Client::with_token(ctx.clone(), t));
+                let identity = match checked {
+                    Ok(s) => Some(s.identity),
+                    Err(e) if e.contains("no storage identity") => {
+                        eprintln!("note: {e}");
+                        None
+                    }
+                    Err(e) => return Err(e),
+                };
+                let place = c0mpute::save_token(&ctx, t, c0mpute::SCOPE, "key")?;
+                println!("signed in to c0mpute with an API key; kept in {place}");
+                if let Some(id) = identity {
+                    println!("storage identity {id}: `sk33p backup FILE` is ready");
+                }
                 return Ok(());
             }
             let no_browser = f.has("--no-browser");
-            let scope = c0mpute::login(&ctx, |url| {
+            let (scope, place) = c0mpute::login(&ctx, |url| {
                 eprintln!("Sign in with c0mpute in your browser:\n  {url}\n(waiting for the browser to come back to this machine...)");
                 if !no_browser {
                     for opener in ["xdg-open", "open"] {
@@ -427,7 +530,7 @@ pub fn cmd(which: &str, args: &[String]) -> Result<(), String> {
                     }
                 }
             })?;
-            println!("signed in to c0mpute (scope: {scope}); token saved to {}", ctx.config.display());
+            println!("signed in to c0mpute (scope: {scope}); token kept in {place}");
             match Session::open(&ctx) {
                 Ok(s) => println!("storage identity {}: `sk33p backup FILE` is ready", s.identity),
                 Err(e) => eprintln!("note: {e}"),
@@ -435,32 +538,35 @@ pub fn cmd(which: &str, args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "logout" => {
-            if c0mpute::logout(&ctx)? {
-                println!("signed out of c0mpute");
-            } else {
-                println!("not signed in");
+            let was_oauth = ctx.load()?["kind"] == "oauth";
+            match c0mpute::logout(&ctx)? {
+                None => println!("not signed in"),
+                Some(true) => println!("signed out of c0mpute: the token was revoked there and forgotten here"),
+                Some(false) if was_oauth => println!("signed out here, but c0mpute could not be reached to revoke the token: revoke it at c0mpute.com (chat, keys)"),
+                Some(false) => println!("signed out: the API key was forgotten here (it is your own key and stays valid at c0mpute.com until you delete it there)"),
             }
             Ok(())
         }
         "backup" => {
-            let s = Session::open(&ctx)?;
             if let Some(name) = &f.rm {
-                let secret = f.secret(false)?;
+                let s = Session::open(&ctx)?;
+                let (secret, _) = f.secret(false)?;
                 let e = s.remove(&secret, name)?;
                 println!("removed backup {} ({})", e.name, human(e.size));
                 return Ok(());
             }
             let [file] = f.pos.as_slice() else {
-                return Err("usage: sk33p backup FILE [--name NAME] [--keyfile K] | sk33p backup --rm NAME".into());
+                return Err("usage: sk33p backup FILE [--name NAME] [--keyfile K | --passphrase-stdin] | sk33p backup --rm NAME".into());
             };
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let s = Session::open(&ctx)?;
             let name = f.name.clone().unwrap_or_else(|| default_out(file).to_string_lossy().into_owned());
-            let secret = f.secret(true)?;
-            let is_prompted = matches!(secret, Secret::Passphrase(..)) && f.keyfile.is_none() && std::env::var("SK33P_PASSPHRASE").map(|v| v.is_empty()).unwrap_or(true);
-            let first = confirm_for(&f);
+            let (secret, prompted) = f.secret(true)?;
+            // The first backup under a typed passphrase: explain, and have it typed again.
             let confirm = || -> Result<(), String> {
-                first()?;
-                if is_prompted {
+                if prompted {
+                    eprintln!("No backups yet under this passphrase. It encrypts every backup on this machine;");
+                    eprintln!("sk33p and c0mpute never see it and cannot recover it. Lose it and the backups are gone.");
                     let again = prompt("repeat the passphrase: ")?;
                     let Secret::Passphrase(p, _) = &secret else { unreachable!() };
                     if again.as_str() != p.as_str() {
@@ -475,11 +581,11 @@ pub fn cmd(which: &str, args: &[String]) -> Result<(), String> {
         }
         "backups" => {
             let s = Session::open(&ctx)?;
-            let files = s.list(&f.secret(false)?)?;
+            let files = s.list(&f.secret(false)?.0)?;
             if f.has("--json") {
                 println!("{}", json!(files.iter().map(Entry::public).collect::<Vec<_>>()));
             } else if files.is_empty() {
-                println!("no backups yet: sk33p backup FILE");
+                println!("no backups under this passphrase or keyfile (each one has its own set): sk33p backup FILE");
             } else {
                 let w = files.iter().map(|e| e.name.chars().count()).max().unwrap_or(4).max(4);
                 println!("{:<w$}  {:>10}  BACKED UP (UTC)", "NAME", "SIZE");
@@ -493,9 +599,12 @@ pub fn cmd(which: &str, args: &[String]) -> Result<(), String> {
             let [name] = f.pos.as_slice() else {
                 return Err("usage: sk33p restore NAME [-o OUT] [--force]".into());
             };
-            let s = Session::open(&ctx)?;
-            let (e, bytes) = s.restore(&f.secret(false)?, name)?;
             let out = f.out.clone().map(PathBuf::from).unwrap_or_else(|| default_out(name));
+            if out.exists() && !f.has("--force") {
+                return Err(format!("{} exists: pass -o OUT or --force", out.display()));
+            }
+            let s = Session::open(&ctx)?;
+            let (e, bytes) = s.restore(&f.secret(false)?.0, name)?;
             write_out(&out, &bytes, f.has("--force"))?;
             println!("restored {} ({}) to {}", e.name, human(e.size), out.display());
             Ok(())
@@ -530,6 +639,8 @@ mod tests {
         staged: HashMap<String, Vec<u8>>,
         code_challenge: String,
         token: String,
+        /// Answer upload requests with this storage error (status, code, message).
+        refuse_uploads: Option<(u16, &'static str, &'static str)>,
     }
 
     type Request = (String, String, HashMap<String, String>, Vec<u8>);
@@ -613,6 +724,11 @@ mod tests {
                     }
                     (_, p) if p.starts_with("/api/") && !token_ok => ("401 Unauthorized", "application/json", br#"{"error":{"code":"unauthorized","message":"no"}}"#.to_vec()),
                     ("GET", "/api/v1/storage/identity") => ("200 OK", "application/json", json!({"linked": true, "identity": identity}).to_string().into_bytes()),
+                    ("POST", "/api/v1/storage/uploads") if st.refuse_uploads.is_some() => {
+                        let (code, name, msg) = st.refuse_uploads.unwrap();
+                        let body = json!({"error": {"code": name, "message": msg}}).to_string().into_bytes();
+                        (if code == 413 { "413 Payload Too Large" } else { "429 Too Many Requests" }, "application/json", body)
+                    }
                     ("POST", "/api/v1/storage/uploads") => {
                         let v: Value = serde_json::from_slice(&body).unwrap();
                         assert!(v["objects"].as_u64().unwrap() >= 2 && v["bytes"].as_u64().unwrap() > 0);
@@ -702,10 +818,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sk33p-backup-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ctx = Ctx { base: base.clone(), gateway: base.clone(), config: dir.join("cfg").join("c0mpute.json") };
+        let ctx = Ctx { base: base.clone(), gateway: base.clone(), config: dir.join("cfg").join("c0mpute.json"), keychain: None };
 
         // Sign in: the "browser" follows the authorize redirect to our loopback port.
-        let scope = c0mpute::login(&ctx, |url| {
+        let (scope, place) = c0mpute::login(&ctx, |url| {
             let url = url.to_string();
             std::thread::spawn(move || {
                 let _ = ureq::get(&url).call();
@@ -713,6 +829,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(scope, "storage:write");
+        assert!(place.contains("0600"), "{place}");
+        {
+            // The authorize URL the browser was sent to: a public client, PKCE S256, a loopback redirect.
+            let w = world.lock().unwrap();
+            let (_, target, _) = w.requests.iter().find(|r| r.1.starts_with("/oauth/authorize")).unwrap();
+            for part in ["response_type=code", "code_challenge_method=S256", "scope=storage%3Awrite", "redirect_uri=http%3A%2F%2F127.0.0.1%3A", "state=", "code_challenge="] {
+                assert!(target.contains(part), "{part} missing from {target}");
+            }
+            assert!(!target.contains("client_secret"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -720,7 +846,8 @@ mod tests {
         }
         assert_eq!(ctx.token().unwrap(), "c0k_test_storage_only");
 
-        let s = Session::open(&ctx).unwrap();
+        let mut s = Session::open(&ctx).unwrap();
+        s.stale_wait = std::time::Duration::ZERO;
         let pass = "orange tractor 42 lantern";
         let secret = Secret::passphrase(pass.into());
         assert!(s.list(&secret).unwrap().is_empty());
@@ -750,18 +877,69 @@ mod tests {
         assert_eq!(e3.site_id, e.site_id);
         assert_eq!(&s.restore(&secret, name).unwrap().1[..], &newer[..]);
 
-        // Wrong passphrase: no backups found, and it will not start a second set by accident.
+        // Wrong passphrase: a clear refusal everywhere, and it will not start a second set by accident.
         let wrong = Secret::passphrase("orange tractor 43 lantern".into());
-        assert!(s.list(&wrong).unwrap_err().contains("different one"));
+        for e in [
+            s.list(&wrong).unwrap_err(),
+            s.restore(&wrong, name).map(|_| ()).unwrap_err(),
+            s.remove(&wrong, name).map(|_| ()).unwrap_err(),
+            s.backup(&wrong, "x", b"x", false, &|| Ok(())).map(|_| ()).unwrap_err(),
+        ] {
+            assert!(e.starts_with("wrong passphrase or keyfile"), "{e}");
+        }
         assert!(s.backup(&wrong, "x", b"x", false, &|| Ok(())).unwrap_err().contains("--new-key"));
-        assert!(s.restore(&wrong, name).is_err());
+        assert_eq!(world.lock().unwrap().sites.len(), 3, "a wrong passphrase uploaded nothing");
+
+        // The network hands back an older list than the one this machine last saved
+        // (a gateway that has not caught up): no write goes on top of it, reads say so.
+        {
+            let index_site = index_object(&secret, &identity).unwrap().site_id();
+            let fresh = world.lock().unwrap().sites[&index_site].clone();
+            let older = sealed::seal(&vault::encrypt(br#"{"v":1,"seq":5,"files":[]}"#, &secret).unwrap(), &index_object(&secret, &identity).unwrap(), &id_pub.to_bytes(), 5).unwrap();
+            world.lock().unwrap().sites.insert(index_site.clone(), (5, older.blob));
+            let e = s.backup(&secret, "late.csv", b"1", false, &|| Ok(())).unwrap_err();
+            assert!(e.contains("older copy") && e.contains("Nothing was changed"), "{e}");
+            assert!(s.remove(&secret, name).unwrap_err().contains("older copy"));
+            assert!(s.index(&secret).unwrap().stale);
+            world.lock().unwrap().sites.insert(index_site, fresh);
+            assert!(!s.index(&secret).unwrap().stale);
+            assert_eq!(s.list(&secret).unwrap().len(), 2, "nothing was lost");
+        }
+
+        // Limits: c0mpute's refusals come out as plain words, and nothing is half-saved.
+        for (refusal, want) in [
+            ((429, "quota_exceeded", "at most 21474836480 bytes of uploads per 24 hours"), "free c0mpute storage limit is reached"),
+            ((429, "rate_limited", "at most 60 uploads per hour"), "too many uploads this hour"),
+            ((413, "too_large", "one upload may be at most 4294967296 bytes"), "too large"),
+        ] {
+            world.lock().unwrap().refuse_uploads = Some(refusal);
+            let e = s.backup(&secret, "over.csv", b"1", false, &|| Ok(())).unwrap_err();
+            assert!(e.contains(want) && e.contains(refusal.2), "{e}");
+        }
+        world.lock().unwrap().refuse_uploads = None;
+        assert_eq!(s.list(&secret).unwrap().len(), 2);
+        let too_big = vec![0u8; MAX_BACKUP_BYTES + 1];
+        assert!(s.backup(&secret, "huge.xlsx", &too_big, false, &|| Ok(())).unwrap_err().contains("over the 100 MiB"));
+
+        // A changed byte in what the network returns is caught, not decrypted to garbage.
+        {
+            let good = world.lock().unwrap().sites[&e.site_id].clone();
+            for at in [sealed::HEADER_LEN + 40, good.1.len() - 1, good.1.len() / 2] {
+                let mut bad = good.clone();
+                bad.1[at] ^= 1;
+                world.lock().unwrap().sites.insert(e.site_id.clone(), bad);
+                assert!(s.restore(&secret, name).is_err(), "byte {at} changed but restore passed");
+            }
+            world.lock().unwrap().sites.insert(e.site_id.clone(), good);
+            assert_eq!(&s.restore(&secret, name).unwrap().1[..], &newer[..]);
+        }
 
         // What left this machine: no file name, no plaintext, no passphrase, no keys.
         {
             let w = world.lock().unwrap();
             let all: Vec<u8> = w.requests.iter().flat_map(|(m, t, b)| [m.as_bytes(), t.as_bytes(), b.as_slice()].concat()).collect();
             let has = |needle: &[u8]| all.windows(needle.len()).any(|x| x == needle);
-            for leak in [&b"SECRETNAME"[..], b"Q3-forecast", b"SECRETCELL", b"notes.csv", pass.as_bytes(), b"orange tractor"] {
+            for leak in [&b"SECRETNAME"[..], b"Q3-forecast", b"SECRETCELL", b"notes.csv", b"notes", b"late.csv", b"xlsx", pass.as_bytes(), b"orange tractor"] {
                 assert!(!has(leak), "{:?} was sent to c0mpute", String::from_utf8_lossy(leak));
             }
             assert!(!has(&e.dek) && !has(sealed::b64url(&e.dek).as_bytes()) && !has(sealed::hex(&e.seed).as_bytes()), "a key was sent");
@@ -771,6 +949,10 @@ mod tests {
                 assert_eq!(&b[..8], &sealed::MAGIC);
             }
             assert_eq!(w.sites.len(), 3, "two backups and one index");
+            // Where things are kept says nothing either: every address is 20 hex characters.
+            for site in w.sites.keys() {
+                assert!(site.len() == 20 && site.bytes().all(|b| b.is_ascii_hexdigit()), "{site}");
+            }
         }
 
         // The owner's c0mpute identity can open the outer layer (as `c0mpute storage get`
@@ -784,7 +966,8 @@ mod tests {
         }
 
         // Remove: gone from the list, and its object is replaced by an empty one.
-        s.remove(&secret, "notes.csv").unwrap();
+        assert!(s.remove(&secret, "nope.csv").unwrap_err().contains("no backup named"));
+        assert_eq!(s.remove(&secret, "./some/dir/notes.csv").unwrap().name, "notes.csv", "--rm takes the file's path too");
         assert_eq!(s.list(&secret).unwrap().len(), 1);
         {
             let w = world.lock().unwrap();
@@ -798,6 +981,18 @@ mod tests {
         c0mpute::save_token(&ctx2, "c0k_test_storage_only", "storage:write", "key").unwrap();
         let s2 = Session::open(&ctx2).unwrap();
         assert_eq!(s2.list(&Secret::passphrase(pass.into())).unwrap().len(), 1);
+        // There a wrong passphrase cannot be told from "no backups": it says so, and nothing is uploaded.
+        assert!(s2.list(&wrong).unwrap().is_empty());
+        let e = s2.restore(&wrong, name).map(|_| ()).unwrap_err();
+        assert!(e.contains("no backups under this passphrase") && e.contains("mistyped"), "{e}");
+
+        // Restore never writes over a file unless told to.
+        let out = dir.join("restored.xlsx");
+        write_out(&out, b"first", false).unwrap();
+        assert!(write_out(&out, b"second", false).unwrap_err().contains("exists"));
+        assert_eq!(std::fs::read(&out).unwrap(), b"first");
+        write_out(&out, b"second", true).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"second");
 
         // Keyfile sets are separate from passphrase sets.
         let kf = dir.join("backup.key");
@@ -805,10 +1000,78 @@ mod tests {
         s2.backup(&k, "k.sker", b"keyfile backup", true, &|| Ok(())).unwrap();
         assert_eq!(&s2.restore(&read_keyfile(&kf, false).unwrap(), "k.sker").unwrap().1[..], b"keyfile backup");
 
-        // Logout revokes and forgets the token.
-        assert!(c0mpute::logout(&ctx).unwrap());
-        assert!(ctx.token().is_err());
-        assert!(Session::open(&ctx2).err().unwrap().contains("sk33p login"), "revoked at the server");
+        // Logout revokes the OAuth token at c0mpute and forgets it here.
+        assert_eq!(c0mpute::logout(&ctx).unwrap(), Some(true));
+        assert!(world.lock().unwrap().requests.iter().any(|r| r.1 == "/api/oauth/revoke" && r.2 == b"token=c0k_test_storage_only"));
+        assert!(ctx.token().unwrap_err().contains("not signed in"));
+        assert!(!std::fs::read_to_string(&ctx.config).unwrap().contains("c0k_"));
+        assert_eq!(c0mpute::logout(&ctx).unwrap(), None);
+        let e = Session::open(&ctx2).err().unwrap();
+        assert!(e.contains("revoked") && e.contains("sk33p login"), "revoked at the server: {e}");
+        // A pasted API key is forgotten, not revoked (it is the person's own key).
+        assert_eq!(c0mpute::logout(&ctx2).unwrap(), Some(false));
+
+        // No network: said plainly.
+        let dead = Ctx { base: "http://127.0.0.1:9".into(), gateway: "http://127.0.0.1:9".into(), config: dir.join("cfg3").join("c0mpute.json"), keychain: None };
+        c0mpute::save_token(&dead, "c0k_x", "storage:write", "key").unwrap();
+        let e = Session::open(&dead).err().unwrap();
+        assert!(e.contains("cannot reach c0mpute") && e.contains("network"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passphrase_from_standard_input() {
+        let s = passphrase_from(&b"correct horse\r\nsecond line\n"[..]).unwrap();
+        let Secret::Passphrase(p, _) = &s else { panic!() };
+        assert_eq!(p.as_str(), "correct horse");
+        assert!(matches!(passphrase_from(&b" spaces stay \n"[..]).unwrap(), Secret::Passphrase(p, _) if p.as_str() == " spaces stay "));
+        assert!(passphrase_from(&b"\n"[..]).is_err() && passphrase_from(&b""[..]).is_err());
+        let f = flags(&["--passphrase-stdin".to_string(), "b.xlsx".to_string(), "--rm".to_string(), "x".to_string()]).unwrap();
+        assert!(f.has("--passphrase-stdin") && f.rm.as_deref() == Some("x") && f.pos == ["b.xlsx"]);
+    }
+
+    /// With a keychain the token is kept there and never written to the config file.
+    #[cfg(unix)]
+    #[test]
+    fn token_goes_to_the_keychain_when_there_is_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("sk33p-tokenstore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ring")).unwrap();
+        let prog = dir.join("secret-tool");
+        std::fs::write(
+            &prog,
+            format!(
+                "#!/bin/sh\nd='{}'\ncase \"$1\" in\n  store) cat > \"$d/$6\";;\n  lookup) [ -f \"$d/$5\" ] || exit 1; cat \"$d/$5\";;\n  clear) rm -f \"$d/$5\";;\nesac\n",
+                dir.join("ring").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ring = c0mpute::Keychain::SecretTool(prog.to_string_lossy().into_owned());
+        let ctx = Ctx { base: "http://127.0.0.1:9".into(), gateway: "http://127.0.0.1:9".into(), config: dir.join("cfg").join("c0mpute.json"), keychain: Some(ring.clone()) };
+        let place = c0mpute::save_token(&ctx, "c0k_in-the-ring", "storage:write", "key").unwrap();
+        assert!(place.contains("keyring"), "{place}");
+        let file = std::fs::read_to_string(&ctx.config).unwrap();
+        assert!(!file.contains("c0k_") && file.contains("\"token_store\": \"keychain\""), "{file}");
+        assert_eq!(ctx.token().unwrap(), "c0k_in-the-ring");
+        assert_eq!(ring.get(&ctx.keychain_account()).as_deref(), Some("c0k_in-the-ring"));
+        // A second config directory has its own entry.
+        let other = Ctx { config: dir.join("cfg-b").join("c0mpute.json"), ..ctx.clone() };
+        assert_ne!(other.keychain_account(), ctx.keychain_account());
+        assert!(other.token().unwrap_err().contains("not signed in"));
+        // The keychain stops answering (locked, no session): said plainly, not "not signed in".
+        let locked = Ctx { keychain: Some(c0mpute::Keychain::SecretTool("/nonexistent/secret-tool".into())), ..ctx.clone() };
+        assert!(locked.token().unwrap_err().contains("keychain"));
+        // Logout takes it out of the keychain.
+        assert_eq!(c0mpute::logout(&ctx).unwrap(), Some(false));
+        assert_eq!(ring.get(&ctx.keychain_account()), None);
+        assert!(ctx.token().unwrap_err().contains("not signed in"));
+        // A keychain that refuses (headless box): the 0600 file is used instead.
+        let place = c0mpute::save_token(&locked, "c0k_in-the-file", "storage:write", "key").unwrap();
+        assert!(place.contains("0600"), "{place}");
+        assert_eq!(std::fs::metadata(&locked.config).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(locked.token().unwrap(), "c0k_in-the-file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
